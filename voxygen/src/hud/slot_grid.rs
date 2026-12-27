@@ -733,7 +733,7 @@ impl<'a, T: AsRef<str>> Widget for ContextMenu<'a, T> {
                         color::YELLOW
                     } else {
                         color::WHITE
-                    }
+                    },
                 )
                 .label(label.as_ref())
                 .label_font_size(self.fonts.cyri.scale(CONTEXT_MENU_FONT_SIZE))
@@ -743,7 +743,7 @@ impl<'a, T: AsRef<str>> Widget for ContextMenu<'a, T> {
                         color::YELLOW
                     } else {
                         color::WHITE
-                    }
+                    },
                 )
                 .hover_image(self.imgs.selection_hover) // Puts a border around the button
                 .press_image(self.imgs.selection_press)

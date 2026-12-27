@@ -346,8 +346,6 @@ pub struct Client {
     connected_server_constants: ServerConstants,
     /// Requested but not yet received plugins
     missing_plugins: HashSet<PluginHash>,
-    /// Locally cached plugins needed by the server
-    local_plugins: Vec<PathBuf>,
 }
 
 /// Holds data related to the current players characters, as well as some
@@ -624,8 +622,6 @@ impl Client {
 
             #[cfg_attr(not(feature = "plugins"), expect(unused_mut))]
             let mut missing_plugins: Vec<PluginHash> = Vec::new();
-            #[cfg_attr(not(feature = "plugins"), expect(unused_mut))]
-            let mut local_plugins: Vec<PathBuf> = Vec::new();
             #[cfg(feature = "plugins")]
             {
                 let already_present = state.ecs().read_resource::<PluginMgr>().plugin_list();
@@ -634,9 +630,14 @@ impl Client {
                         // look in config_dir first (cache)
                         if let Ok(local_path) = common_state::plugin::find_cached(&config_dir, hash)
                         {
-                            local_plugins.push(local_path);
+                            let ecs = state.ecs();
+                            if let Err(e) = ecs
+                                .write_resource::<PluginMgr>()
+                                .load_server_plugin(local_path, ecs)
+                            {
+                                tracing::error!(?e, "load local plugin");
+                            }
                         } else {
-                            //tracing::info!("cache not found {local_path:?}");
                             tracing::info!("Server requires plugin {hash:x?}");
                             missing_plugins.push(*hash);
                         }
@@ -881,8 +882,11 @@ impl Client {
                 Ok(Arc::new(
                     DynamicImage::ImageRgba8({
                         // Should not fail if the dimensions are correct.
-                        let map =
-                            image::ImageBuffer::from_raw(u32::from(map_size.x), u32::from(map_size.y), raw);
+                        let map = image::ImageBuffer::from_raw(
+                            u32::from(map_size.x),
+                            u32::from(map_size.y),
+                            raw,
+                        );
                         map.ok_or_else(|| Error::Other("Server sent a bad world map image".into()))?
                     })
                     // Flip the image, since Voxygen uses an orientation where rotation from
@@ -916,7 +920,6 @@ impl Client {
                 max_group_size,
                 client_timeout,
                 missing_plugins,
-                local_plugins,
                 role,
             ))
         });
@@ -936,7 +939,6 @@ impl Client {
             max_group_size,
             client_timeout,
             missing_plugins,
-            local_plugins,
             role,
         ) = loop {
             tokio::select! {
@@ -1032,7 +1034,6 @@ impl Client {
 
             connected_server_constants: server_constants,
             missing_plugins: missing_plugins_set,
-            local_plugins,
         })
     }
 
@@ -3452,9 +3453,6 @@ impl Client {
 
     /// true if missing_plugins is not empty
     pub fn are_plugins_missing(&self) -> bool { !self.missing_plugins.is_empty() }
-
-    /// extract list of locally cached plugins to load
-    pub fn take_local_plugins(&mut self) -> Vec<PathBuf> { std::mem::take(&mut self.local_plugins) }
 }
 
 impl Drop for Client {
