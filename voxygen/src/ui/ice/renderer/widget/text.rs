@@ -1,5 +1,4 @@
 use super::super::{super::FontId, IcedRenderer, Primitive};
-use glyph_brush::GlyphCruncher;
 use iced::{Color, HorizontalAlignment, Rectangle, Size, VerticalAlignment, mouse, text};
 
 impl text::Renderer for IcedRenderer {
@@ -8,27 +7,10 @@ impl text::Renderer for IcedRenderer {
     // TODO: expose as setting
     fn default_size(&self) -> u16 { 20 }
 
-    fn measure(&self, content: &str, size: u16, font: Self::Font, bounds: Size) -> (f32, f32) {
-        // Using the physical scale might make these cached info usable below?
-        // Although we also have a position of the screen so this could be useless
-        let p_scale = self.p_scale;
-        // TODO: would be nice if the method was mut
-        let section = glyph_brush::Section {
-            screen_position: (0.0, 0.0),
-            bounds: (bounds.width * p_scale, bounds.height * p_scale),
-            layout: Default::default(),
-            text: vec![glyph_brush::Text {
-                text: content,
-                scale: (size as f32 * p_scale).into(),
-                font_id: font.0,
-                extra: (),
-            }],
-        };
-
-        let maybe_rect = self.cache.glyph_calculator().glyph_bounds(section);
-        maybe_rect.map_or((0.0, 0.0), |rect| {
-            (rect.width() / p_scale, rect.height() / p_scale)
-        })
+    fn measure(&self, content: &str, size: u16, font: Self::Font, _bounds: Size) -> (f32, f32) {
+        // Measure with font advance widths rather than ink bounding boxes so the
+        // widget's layout size matches how `position_glyphs` positions glyphs.
+        self.measure_advance(content, size, font)
     }
 
     fn draw(

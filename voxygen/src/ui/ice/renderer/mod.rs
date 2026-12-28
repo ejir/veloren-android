@@ -358,6 +358,41 @@ impl IcedRenderer {
         Aabr { min, max }
     }
 
+    fn measure_advance(&self, content: &str, size: u16, font: FontId) -> (f32, f32) {
+        use glyph_brush::{
+            GlyphCruncher,
+            ab_glyph::{Font as _, ScaleFont},
+        };
+        if content.is_empty() {
+            return (0.0, 0.0);
+        }
+        let p_scale = self.p_scale;
+        let scale = size as f32 * p_scale;
+        let calculator = self.cache.glyph_calculator();
+        let Some(font_arc) = calculator.fonts().get(font.0.0) else {
+            return (0.0, 0.0);
+        };
+        let scaled = font_arc.as_scaled(scale);
+        let mut max_width: f32 = 0.0;
+        for line in content.split('\n') {
+            let mut line_width: f32 = 0.0;
+            let mut prev = None;
+            for ch in line.chars() {
+                let id = scaled.glyph_id(ch);
+                if let Some(p) = prev {
+                    line_width += scaled.kern(p, id);
+                }
+                line_width += scaled.h_advance(id);
+                prev = Some(id);
+            }
+            max_width = max_width.max(line_width);
+        }
+        let line_count = content.split('\n').count() as f32;
+        let width = max_width / p_scale + 2.0;
+        let height = (scaled.height() * line_count).max(scale) / p_scale;
+        (width.max(0.0), height)
+    }
+
     fn position_glyphs(
         &mut self,
         bounds: iced::Rectangle,
@@ -387,10 +422,18 @@ impl IcedRenderer {
         let section = glyph_brush::Section {
             screen_position: (x * p_scale, y * p_scale),
             bounds: (bounds.width * p_scale, bounds.height * p_scale),
-            layout: glyph_brush::Layout::Wrap {
-                line_breaker: Default::default(),
-                h_align,
-                v_align,
+            layout: if text.contains('\n') {
+                glyph_brush::Layout::Wrap {
+                    line_breaker: Default::default(),
+                    h_align,
+                    v_align,
+                }
+            } else {
+                glyph_brush::Layout::SingleLine {
+                    line_breaker: Default::default(),
+                    h_align,
+                    v_align,
+                }
             },
             text: vec![glyph_brush::Text {
                 text,
