@@ -155,15 +155,25 @@ impl LodData {
                 view_formats: &[],
             };
 
+            let clamp_mode = if renderer
+                .device()
+                .features()
+                .contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER)
+            {
+                wgpu::AddressMode::ClampToBorder
+            } else {
+                wgpu::AddressMode::ClampToEdge
+            };
             let sampler_info = wgpu::SamplerDescriptor {
                 label: None,
-                address_mode_u: wgpu::AddressMode::ClampToBorder,
-                address_mode_v: wgpu::AddressMode::ClampToBorder,
-                address_mode_w: wgpu::AddressMode::ClampToBorder,
+                address_mode_u: clamp_mode,
+                address_mode_v: clamp_mode,
+                address_mode_w: clamp_mode,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::FilterMode::Nearest,
-                border_color: Some(wgpu::SamplerBorderColor::TransparentBlack),
+                border_color: (clamp_mode == wgpu::AddressMode::ClampToBorder)
+                    .then_some(wgpu::SamplerBorderColor::TransparentBlack),
                 ..Default::default()
             };
 

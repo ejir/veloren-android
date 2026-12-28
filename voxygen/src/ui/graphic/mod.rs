@@ -728,7 +728,17 @@ fn create_image_texture(
         dimension: Some(wgpu::TextureViewDimension::D2),
         ..Default::default()
     };
-    let address_mode = address_mode.unwrap_or(wgpu::AddressMode::ClampToEdge);
+    let address_mode = match address_mode {
+        Some(wgpu::AddressMode::ClampToBorder)
+            if !renderer
+                .device()
+                .features()
+                .contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER) =>
+        {
+            wgpu::AddressMode::ClampToEdge
+        },
+        other => other.unwrap_or(wgpu::AddressMode::ClampToEdge),
+    };
     let sampler_info = wgpu::SamplerDescriptor {
         address_mode_u: address_mode,
         address_mode_v: address_mode,

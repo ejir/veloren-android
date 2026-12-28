@@ -20,6 +20,7 @@ uniform sampler s_tex;
 layout (std140, set = 2, binding = 2)
 uniform tex_locals {
     uvec2 texture_size;
+    uvec2 pad;
 };
 
 layout(location = 0) out vec4 tgt_color;

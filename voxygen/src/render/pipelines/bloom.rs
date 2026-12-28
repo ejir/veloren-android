@@ -53,12 +53,14 @@ pub struct BindGroup {
 #[derive(Copy, Clone, Debug, Zeroable, Pod)]
 pub struct Locals {
     halfpixel: [f32; 2],
+    _pad: [f32; 2],
 }
 
 impl Locals {
     pub fn new(source_texture_resolution: Vec2<f32>) -> Self {
         Self {
             halfpixel: source_texture_resolution.map(|e| 0.5 / e).into_array(),
+            _pad: [0.0; 2],
         }
     }
 }

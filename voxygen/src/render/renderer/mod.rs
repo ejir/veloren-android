@@ -196,6 +196,8 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub fn device(&self) -> &wgpu::Device { &self.device }
+
     /// Create a new `Renderer` from a variety of backend-specific components
     /// and the window targets.
     pub fn new(
@@ -290,12 +292,16 @@ impl Renderer {
         );
         let graphics_backend = info.backend;
 
+        let adapter_limits = adapter.limits();
         let required_limits = wgpu::Limits {
-            max_texture_dimension_1d: 0,
-            max_texture_dimension_2d: supported_limits.max_texture_dimension_2d.min(8192),
-            max_texture_dimension_3d: 0,
-            max_push_constant_size: 64,
-            ..Default::default()
+            max_texture_dimension_1d: adapter_limits.max_texture_dimension_1d,
+            max_texture_dimension_2d: supported_limits
+                .max_texture_dimension_2d
+                .min(8192)
+                .min(adapter_limits.max_texture_dimension_2d),
+            max_texture_dimension_3d: adapter_limits.max_texture_dimension_3d,
+            max_push_constant_size: 64.min(adapter_limits.max_push_constant_size),
+            ..adapter_limits
         };
 
         #[cfg(any())] // Add this back when tracing is added back to `wgpu`
@@ -330,8 +336,9 @@ impl Renderer {
             runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 // TODO
                 label: None,
-                required_features: wgpu::Features::DEPTH_CLIP_CONTROL
-                    | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
+                required_features: (wgpu::Features::DEPTH_CLIP_CONTROL
+                    | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER)
+                    & adapter.features()
                     | wgpu::Features::PUSH_CONSTANTS
                     // Only used for `ExperimentalShader::Wireframe`, so don't gate all builds on
                     // its presence.

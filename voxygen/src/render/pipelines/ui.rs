@@ -66,12 +66,14 @@ impl Default for Locals {
 #[derive(Copy, Clone, Debug, Zeroable, Pod)]
 pub struct TexLocals {
     texture_size: [u32; 2],
+    _pad: [u32; 2],
 }
 
 impl From<Vec2<u32>> for TexLocals {
     fn from(texture_size: Vec2<u32>) -> Self {
         Self {
             texture_size: texture_size.into_array(),
+            _pad: [0; 2],
         }
     }
 }
