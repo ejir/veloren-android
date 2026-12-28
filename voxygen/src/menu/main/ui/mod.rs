@@ -751,6 +751,8 @@ impl Controls {
 fn screen_wants_ime(screen: &Screen) -> bool {
     match screen {
         Screen::Login { screen, .. } => screen.banner.server.is_focused(),
+        #[cfg(feature = "singleplayer")]
+        Screen::WorldSelector { screen, .. } => screen.is_input_focused(),
         Screen::Connecting {
             screen,
             connection_state: ConnectionState::CredentialsPrompt { .. },

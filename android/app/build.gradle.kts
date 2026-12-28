@@ -135,7 +135,12 @@ val buildRustAndroid = tasks.register<Exec>("buildRustAndroid") {
                 .filter { it.isNotBlank() }
                 .joinToString(File.pathSeparator),
         )
-        environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+        val ndkPath = android.ndkDirectory.absolutePath
+        environment("ANDROID_NDK_HOME", ndkPath)
+        // CMake's Platform/Android-Determine module checks ANDROID_NDK_ROOT and
+        // ANDROID_NDK (not ANDROID_NDK_HOME) when shaderc builds from source.
+        environment("ANDROID_NDK_ROOT", ndkPath)
+        environment("ANDROID_NDK", ndkPath)
         commandLine(
             "cargo", "ndk",
             "-t", "arm64-v8a",

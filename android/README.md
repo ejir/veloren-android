@@ -75,18 +75,53 @@ Delivery or another on-demand asset mechanism rather than remain in the base
 APK. The CI release is a signed, arm64 sideload APK for device testing and
 direct distribution; it is not Play Store-ready.
 
+## Singleplayer (offline)
+
+The `android` Cargo feature now includes `singleplayer`, so both the Gradle debug
+build and the CI release build ship with the embedded server enabled. No account,
+auth server, network connection, or external game server is required.
+
+- **Entry:** On the title screen tap **Singleplayer**, then **Play**. On first use
+  the selector automatically creates and selects a world using the bundled
+  pre-generated world map, so starting a game copies the map rather than running
+  full procedural world generation on the phone.
+- **World management:** Use **New World**, world name/seed fields, **Create Custom**,
+  and the map sliders to create or customize worlds. World name and seed fields
+  summon the Android soft keyboard when focused. Custom map generation settings
+  are scrollable; **Play** and world management buttons stay pinned at the bottom.
+  Large custom maps (high `x_lg`/`y_lg` or erosion quality) can take a long time
+  and significant RAM on mobile devices.
+- **Offline transport:** Singleplayer connects over Veloren's in-process MPSC
+  channel; singleplayer startup does not bind external TCP game or query sockets.
+  `INTERNET` permission in the manifest is only needed for optional multiplayer.
+- **Saving:** Character data (inventory, skills, position, pets, etc.) is stored
+  in each world's SQLite database and simulation state is saved in the world's
+  private directory under `userdata/singleplayer_worlds/`. Leaving a session via
+  the in-game menu (or closing the app through the normal lifecycle) disconnects
+  with persistence and waits for the database/rtsim writes before the server
+  thread exits.
+- **Backgrounding:** Switching apps or turning off the screen pauses the
+  singleplayer simulation and mutes audio; returning restores sound and unpauses
+  only if the game was not already manually paused. Manual pause/settings/logout
+  remain in the escape menu, opened with the top-left touch **Menu** button.
+  Android can still kill a process that stays backgrounded for a long time, so
+  use **Save and quit** in the menu before leaving a session for an extended
+  period.
+
 ## Controls
 
 Menus use the existing touch-aware UI. In a game session, the lower-left area is
 a virtual movement stick; swipe on the right side to turn the camera. The
 translucent right-side targets are attack, secondary action, jump, interact,
-and roll.
+and roll. The top-left menu buttons open Inventory, Diary, and the Escape menu
+(which pauses singleplayer and contains settings and logout).
 Hardware keyboard and gamepad input remain available where Android exposes them.
 
 ## Current scope
 
 This is an early porting path, not a release-ready Android client. It targets
-arm64 Vulkan/OpenGL-capable devices and inherits the desktop client's network
-and server requirements. Graphics quality defaults to low on Android. The APK
-has not been built or tested on a device in the current development environment;
-Android SDK/NDK and Rust are not installed there.
+arm64 Vulkan/OpenGL-capable devices. Offline singleplayer is bundled, and online
+multiplayer uses the same server addresses/authentication options as desktop.
+Graphics quality defaults to low on Android. Building the APK in CI or a
+workstation environment does not by itself verify rendering or touch behavior
+on physical hardware; test on a real device before distribution.
