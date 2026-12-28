@@ -110,6 +110,9 @@ pub enum Gameplay {
 
     AdjustAimOffsetX(f32),
     AdjustAimOffsetY(f32),
+    AdjustTouchOpacity(f32),
+    AdjustTouchSizeScale(f32),
+    AdjustTouchLookSensitivity(f32),
 
     ResetGameplaySettings,
 }
@@ -564,6 +567,15 @@ impl SettingsChange {
                     },
                     Gameplay::AdjustAimOffsetY(offset) => {
                         settings.gameplay.aim_offset_y = offset;
+                    },
+                    Gameplay::AdjustTouchOpacity(value) => {
+                        settings.gameplay.touch.opacity = value.clamp(0.25, 0.90);
+                    },
+                    Gameplay::AdjustTouchSizeScale(value) => {
+                        settings.gameplay.touch.size_scale = value.clamp(0.85, 1.15);
+                    },
+                    Gameplay::AdjustTouchLookSensitivity(value) => {
+                        settings.gameplay.touch.look_sensitivity = value.clamp(0.4, 2.5);
                     },
                     Gameplay::ResetGameplaySettings => {
                         // Reset Gameplay Settings

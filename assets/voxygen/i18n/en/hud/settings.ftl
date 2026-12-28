@@ -191,3 +191,6 @@ hud-settings-game_layers = Game Layers
 hud-settings-menu_buttons = Menu Buttons
 hud-settings-row_background_opacity = Row Background Opacity
 hud-settings-pause_menu_overlay_opacity = Pause Menu Overlay Opacity
+hud-settings-touch_opacity = Touch button opacity
+hud-settings-touch_size_scale = Touch button size
+hud-settings-touch_look_sensitivity = Touch camera sensitivity

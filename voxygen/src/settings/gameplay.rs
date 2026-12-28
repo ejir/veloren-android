@@ -24,6 +24,7 @@ pub struct GameplaySettings {
     pub aim_offset_x: f32,
     pub aim_offset_y: f32,
     pub show_all_recipes: bool,
+    pub touch: TouchSettings,
 }
 
 impl Default for GameplaySettings {
@@ -48,6 +49,29 @@ impl Default for GameplaySettings {
             aim_offset_x: 0.6,
             aim_offset_y: 0.0,
             show_all_recipes: false,
+            touch: TouchSettings::default(),
+        }
+    }
+}
+
+/// Touch overlay appearance and camera sensitivity options for phones.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TouchSettings {
+    /// Base opacity multiplier (0.25..=0.90).
+    pub opacity: f32,
+    /// Button size multiplier (0.85..=1.15).
+    pub size_scale: f32,
+    /// Extra multiplier on touch camera look sensitivity (0.4..=2.5).
+    pub look_sensitivity: f32,
+}
+
+impl Default for TouchSettings {
+    fn default() -> Self {
+        Self {
+            opacity: 0.55,
+            size_scale: 1.0,
+            look_sensitivity: 1.0,
         }
     }
 }

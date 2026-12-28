@@ -110,12 +110,63 @@ auth server, network connection, or external game server is required.
 
 ## Controls
 
-Menus use the existing touch-aware UI. In a game session, the lower-left area is
-a virtual movement stick; swipe on the right side to turn the camera. The
-translucent right-side targets are attack, secondary action, jump, interact,
-and roll. The top-left menu buttons open Inventory, Diary, and the Escape menu
-(which pauses singleplayer and contains settings and logout).
-Hardware keyboard and gamepad input remain available where Android exposes them.
+Menus use the existing touch-aware UI. In a game session, the pointer is grabbed
+and the translucent circular touch overlay is drawn on top of the HUD. Hardware
+keyboard and gamepad input remain available where Android exposes them.
+
+- **Movement stick (lower left):** Touch anywhere in the left stick zone
+  (`x < 42%` width, `y > 30%` height, outside buttons) to anchor the stick ring
+  under that finger. The thumb knob tracks your finger with a 12% travel deadzone
+  and clamps to the ring; pushing up moves forward (analog magnitude). Releasing
+  the finger centres movement back to zero. A second finger landing in the stick
+  zone becomes camera look rather than stealing the stick.
+- **Camera look:** Touch outside the stick zone and buttons and drag. Look delta
+  is normalised by screen height (so sensitivity is consistent across
+  resolutions), scaled by your pan sensitivity and the touch camera sensitivity
+  slider, and single-event spikes are clamped to 12% of screen height to avoid
+  camera flings. Y inversion follows your mouse Y inversion setting.
+- **Right-hand combat cluster:** Attack (large circle at lower right), Secondary
+  (alt/special), Jump, Roll, plus Interact when a target or dialogue is available.
+  Buttons show a bright gold ring while a finger is pressing them, distinct from
+  the green ring used for persistent toggle states (wielded, lantern on,
+  blocking, sneaking, More expanded, etc.).
+- **More and context actions:** The **More** button sits on the right side within
+  thumb reach. Tapping it toggles a large-button context grid to the left of
+  More; a page indicator button (e.g. `1/2`) appears beside More when there are
+  multiple pages. Chat leads the grid, while the first three enabled non-chat
+  context actions (such as Mount/Unmount, Trade, Stay/Follow) stay anchored in a
+  fixed column that never moves when More opens, pages change, or context
+  targets appear/disappear. Context actions include Wield/Sheathe, Block (when
+  wielding), Lantern (when dark or lit), Glide, Sneak, Sit, Crawl, Dance, Greet,
+  Zoom In/Out/Lock, etc., shown only when currently usable. On death, gameplay
+  buttons hide and a central Respawn button appears alongside menu buttons and
+  Chat/More.
+- **Circular forgiving hit targets, never overlapping:** Buttons are circular
+  with a 4% radius forgiveness margin, laid out in screen-height units with
+  non-overlapping circles and hit regions across landscape aspect ratios from
+  6:5 tablets to ultrawide phones, clear of the bottom hotbar and minimap. Size
+  scale (`0.85x` to `1.15x`) is applied to the layout itself.
+- **Top-left menus and hotbar slots:** Inventory, Diary, and Menu (Escape) stay
+  at the top left, with quick slots `1`–`5` below them. Menu (Escape) opens the
+  in-game menu (pauses offline singleplayer and provides Settings and Logout).
+- **Anti-stuck input guarantees:** Multi-finger presses on the same action are
+  ref-counted (lifting one finger while another still holds the button does not
+  send release; More/NextPage act once per press edge). Held buttons whose
+  region disappears (e.g. an Interact prompt vanishing) release automatically.
+  Opening menus, ungrabbing the pointer, cancelling touches, backgrounding the
+  app, or exiting releases all held inputs cleanly.
+
+### Touch appearance and sensitivity settings
+
+Three persistent sliders are available under **Gameplay Settings** (reset by
+Reset Gameplay Settings, strings in English and Simplified Chinese):
+
+- **Touch button opacity** (`0.25`–`0.90`, default `0.55`): Base alpha of rings,
+  fills, knob, and labels.
+- **Touch button size** (`0.85`–`1.15`, default `1.00`): Scales button diameters,
+  stick travel, and grid layout together.
+- **Touch camera sensitivity** (`0.4`–`2.5`, default `1.00`): Multiplier on the
+  screen-height-normalised touch camera sensitivity.
 
 ## Current scope
 

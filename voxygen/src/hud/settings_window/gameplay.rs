@@ -68,6 +68,15 @@ widget_ids! {
         aim_offset_y_slider,
         aim_offset_y_label,
         aim_offset_y_value,
+        touch_opacity_label,
+        touch_opacity_slider,
+        touch_opacity_value,
+        touch_size_scale_label,
+        touch_size_scale_slider,
+        touch_size_scale_value,
+        touch_look_sensitivity_label,
+        touch_look_sensitivity_slider,
+        touch_look_sensitivity_value,
     }
 }
 
@@ -767,12 +776,117 @@ impl Widget for Gameplay<'_> {
             .color(TEXT_COLOR)
             .set(state.ids.aim_offset_y_value, ui);
 
+        // Touch opacity
+        let touch = self.global_state.settings.gameplay.touch;
+        Text::new(&self.localized_strings.get_msg("hud-settings-touch_opacity"))
+            .down_from(state.ids.aim_offset_y_slider, 10.0)
+            .font_size(self.fonts.cyri.scale(14))
+            .font_id(self.fonts.cyri.conrod_id)
+            .color(TEXT_COLOR)
+            .set(state.ids.touch_opacity_label, ui);
+
+        if let Some(new_val) = ImageSlider::continuous(
+            touch.opacity,
+            0.25,
+            0.90,
+            self.imgs.slider_indicator,
+            self.imgs.slider,
+        )
+        .w_h(550.0, 22.0)
+        .down_from(state.ids.touch_opacity_label, 10.0)
+        .track_breadth(30.0)
+        .slider_length(10.0)
+        .pad_track((5.0, 5.0))
+        .set(state.ids.touch_opacity_slider, ui)
+        {
+            events.push(AdjustTouchOpacity(new_val));
+        }
+
+        Text::new(&format!("{:.2}", touch.opacity))
+            .right_from(state.ids.touch_opacity_slider, 8.0)
+            .font_size(self.fonts.cyri.scale(14))
+            .font_id(self.fonts.cyri.conrod_id)
+            .color(TEXT_COLOR)
+            .set(state.ids.touch_opacity_value, ui);
+
+        // Touch size scale
+        Text::new(
+            &self
+                .localized_strings
+                .get_msg("hud-settings-touch_size_scale"),
+        )
+        .down_from(state.ids.touch_opacity_slider, 10.0)
+        .font_size(self.fonts.cyri.scale(14))
+        .font_id(self.fonts.cyri.conrod_id)
+        .color(TEXT_COLOR)
+        .set(state.ids.touch_size_scale_label, ui);
+
+        if let Some(new_val) = ImageSlider::continuous(
+            touch.size_scale,
+            0.85,
+            1.15,
+            self.imgs.slider_indicator,
+            self.imgs.slider,
+        )
+        .w_h(550.0, 22.0)
+        .down_from(state.ids.touch_size_scale_label, 10.0)
+        .track_breadth(30.0)
+        .slider_length(10.0)
+        .pad_track((5.0, 5.0))
+        .set(state.ids.touch_size_scale_slider, ui)
+        {
+            events.push(AdjustTouchSizeScale(new_val));
+        }
+
+        Text::new(&format!("{:.2}", touch.size_scale))
+            .right_from(state.ids.touch_size_scale_slider, 8.0)
+            .font_size(self.fonts.cyri.scale(14))
+            .font_id(self.fonts.cyri.conrod_id)
+            .color(TEXT_COLOR)
+            .set(state.ids.touch_size_scale_value, ui);
+
+        // Touch look sensitivity
+        Text::new(
+            &self
+                .localized_strings
+                .get_msg("hud-settings-touch_look_sensitivity"),
+        )
+        .down_from(state.ids.touch_size_scale_slider, 10.0)
+        .font_size(self.fonts.cyri.scale(14))
+        .font_id(self.fonts.cyri.conrod_id)
+        .color(TEXT_COLOR)
+        .set(state.ids.touch_look_sensitivity_label, ui);
+
+        if let Some(new_val) = ImageSlider::continuous(
+            touch.look_sensitivity,
+            0.4,
+            2.5,
+            self.imgs.slider_indicator,
+            self.imgs.slider,
+        )
+        .w_h(550.0, 22.0)
+        .down_from(state.ids.touch_look_sensitivity_label, 10.0)
+        .track_breadth(30.0)
+        .slider_length(10.0)
+        .pad_track((5.0, 5.0))
+        .set(state.ids.touch_look_sensitivity_slider, ui)
+        {
+            events.push(AdjustTouchLookSensitivity(new_val));
+        }
+
+        Text::new(&format!("{:.2}", touch.look_sensitivity))
+            .right_from(state.ids.touch_look_sensitivity_slider, 8.0)
+            .font_size(self.fonts.cyri.scale(14))
+            .font_id(self.fonts.cyri.conrod_id)
+            .color(TEXT_COLOR)
+            .set(state.ids.touch_look_sensitivity_value, ui);
+
         // Reset the gameplay settings to the default settings
         if Button::image(self.imgs.button)
             .w_h(RESET_BUTTONS_WIDTH, RESET_BUTTONS_HEIGHT)
             .hover_image(self.imgs.button_hover)
             .press_image(self.imgs.button_press)
-            .down_from(state.ids.aim_offset_y_slider, 12.0)
+            .down_from(state.ids.touch_look_sensitivity_slider, 12.0)
             .label(
                 &self
                     .localized_strings

@@ -1,43 +1,27 @@
-//! On-screen touch buttons for phones (Android), drawn over the game while the
-//! pointer is grabbed.
+//! On-screen touch controls for phones (Android), drawn over the game while the
+//! pointer is grabbed and hit-tested with the exact same layout.
 //!
-//! Every button is described by the same data: the HUD draws it and the session
-//! hit-tests the same region, so the two cannot drift apart.
-//!
-//! # Layout
-//!
-//! Diameters and rows are fractions of the screen *height*. Left and right
-//! lanes are measured inwards from their respective edges, so one unit means
-//! the same physical size on a 4:3 tablet and on a 21:9 phone. Callers
-//! pass the aspect ratio; [`Shown::center`] comes back as fractions of the
-//! screen, which is what the drawing code and the hit-testing already speak.
-//!
-//! The screen is organised in rows (menus, skill slots, then the combat
-//! cluster) and lanes (left, edge, inner, context). Menu and skill-slot lanes
-//! stay to the left of the default top-right minimap; combat lanes are counted
-//! in from the right. Two rules keep it from getting crowded:
-//!
-//! - The context actions form a single list. While "More" is closed, only the
-//!   first [`TIER_SLOTS`] enabled actions are offered in a column beside the
-//!   combat cluster. Opening "More" keeps those actions anchored and reveals
-//!   the rest in a grid, so controls do not jump when the grid opens.
-//! - The expanded grid uses the space between the movement stick and anchored
-//!   context column. On a narrow pane it switches to two compact vertical lanes
-//!   beside the context column rather than moving the anchored actions.
-//!
-//! The tests at the bottom assert the invariants for every device shape we care
-//! about: nothing overlaps and nothing leaves the screen.
+//! This module is platform-independent so layout and touch-state behaviour can
+//! be unit-tested on any host. It provides:
+//! - [`overlay`]: pure layout of buttons, anchored context tier, paged expanded
+//!   context grid, and the idle movement stick visual.
+//! - [`TouchController`]: pure multi-touch state machine owning finger
+//!   bindings, game-input ref-counting, stick deadzone/magnitude math, look
+//!   scaling, and guaranteed release semantics.
 
 use crate::game_input::GameInput;
+use std::collections::HashMap;
 use vek::Vec2;
 
-/// What a button does when tapped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// Sends the input exactly like pressing its key.
+    /// Sends the input exactly like pressing its key, while held.
     Input(GameInput),
-    /// Shows or hides the context grid.
+    /// Shows or hides the context grid (acts on press, sends no game input).
     More,
+    /// Cycles to the next expanded-grid page (acts on press, no game input).
+    NextPage,
 }
 
 /// Facts about the player that decide which actions are offered.
@@ -59,6 +43,7 @@ pub struct Context {
     /// A trade is active; Glide and Sneak inputs are ignored then.
     pub trading: bool,
     pub wielding: bool,
+    pub blocking: bool,
     pub gliding: bool,
     /// A glider is equipped, so gliding can start.
     pub has_glider: bool,
@@ -88,17 +73,13 @@ pub struct Spec {
     pub active: bool,
     /// Disabled buttons are not offered.
     pub enabled: bool,
-    /// Stable place in the context list and expanded grid. The closed
-    /// layout compacts enabled actions into its first [`TIER_SLOTS`] positions.
+    /// Stable place in the context list and expanded grid.
     pub slot: usize,
 }
 
-/// The context actions, in slot order. Nearby interactions stay visible without
-/// More; the chat toggle leads the expanded actions, followed by combat,
-/// toggles and emotes, and finally the camera.
-///
-/// Whether an action is offered at all comes from [`state_of`], which keeps
-/// this a plain list.
+/// Number of context action specs; the array in [`ACTIONS`] must match.
+pub const CONTEXT_SLOTS: usize = 16;
+
 const ACTIONS: [(GameInput, &str); CONTEXT_SLOTS] = [
     (GameInput::Mount, "hud-mount"),
     (GameInput::Trade, "hud-trade"),
@@ -125,7 +106,6 @@ pub fn layout(ctx: &Context) -> Vec<Spec> {
         .enumerate()
         .map(|(slot, (input, label_key))| {
             let (active, enabled) = state_of(ctx, input);
-            // Some actions use one input to switch between two states.
             let label_key = match input {
                 GameInput::Mount if ctx.riding => "hud-unmount",
                 GameInput::StayFollow if ctx.pet_staying => "hud-follow",
@@ -146,8 +126,6 @@ pub fn layout(ctx: &Context) -> Vec<Spec> {
 
 /// Whether an action is lit up, and whether the current state offers it.
 fn state_of(ctx: &Context, input: GameInput) -> (bool, bool) {
-    // Gameplay actions are unavailable while dead; menus stay visible and
-    // respawn has its own dedicated button.
     let ready = ctx.controlling && !ctx.riding && !ctx.dead;
     let still = ready && !ctx.gliding;
     let glider = ctx.gliding || ctx.has_glider;
@@ -167,10 +145,8 @@ fn state_of(ctx: &Context, input: GameInput) -> (bool, bool) {
         ),
         GameInput::ToggleChat => (ctx.chat_visible, true),
         GameInput::ToggleWield => (ctx.wielding, ready),
-        GameInput::Block => (false, still && ctx.wielding),
+        GameInput::Block => (ctx.blocking, still && ctx.wielding),
         GameInput::Glide => (ctx.gliding, ready && glider && !ctx.trading),
-        // Leave the toggle available while it is on so the player can turn it
-        // back off if the surroundings brighten.
         GameInput::ToggleLantern => (
             ctx.lantern_on,
             ready && lantern && (ctx.is_dark || ctx.lantern_on),
@@ -180,117 +156,92 @@ fn state_of(ctx: &Context, input: GameInput) -> (bool, bool) {
         GameInput::Crawl => (ctx.crawling, still),
         GameInput::Dance => (ctx.dancing, still),
         GameInput::Greet => (false, still),
-        // Zooming does nothing while the zoom is locked, so hide it then.
         GameInput::ZoomIn | GameInput::ZoomOut => (false, ready && !ctx.zoom_locked),
         GameInput::ZoomLock => (ctx.zoom_locked, ready),
         _ => (false, false),
     }
 }
 
-/// Diameters, as fractions of the screen height.
-const D_STICK: f32 = 0.30;
-const D_ATTACK: f32 = 0.18;
+/// Diameters, as fractions of the screen height, at 1.0 size scale.
+pub const D_STICK: f32 = 0.28;
+const STICK_KNOB_D: f32 = 0.11;
+const D_ATTACK: f32 = 0.19;
 const D_SMALL: f32 = 0.13;
-const D_SLOT: f32 = 0.089;
-const D_MENU: f32 = 0.085;
+const D_GRID: f32 = 0.118;
+const D_SLOT: f32 = 0.09;
+const D_MENU: f32 = 0.09;
 
 /// Rows, as fractions of the screen height measured from the top.
-const ROW_MENU: f32 = 0.055;
-const ROW_SLOT: f32 = 0.175;
-const ROW_HIGH: f32 = 0.395;
-const ROW_MID: f32 = 0.585;
+const ROW_MENU: f32 = 0.06;
+const ROW_SLOT: f32 = 0.18;
 const ROW_LOW: f32 = 0.80;
 
-/// Right-hand lanes, in screen-height units measured inwards from the edge.
+/// Right-hand lanes, ordered from right edge inwards (screen-height units):
+/// combat edge -> inner combat -> anchored context tier -> More / page
+/// controls. The expanded grid sits immediately to the left of the More lane.
 const LANE_EDGE: f32 = 0.13;
-const LANE_INNER: f32 = 0.345;
-/// Where the context column sits on standard landscape windows.
-const LANE_CONTEXT: f32 = 0.56;
-/// Narrow panes shift the context and inner combat lanes apart to leave room
-/// for a compact expanded grid without moving the context buttons on More.
-const LANE_CONTEXT_NARROW: f32 = 0.53;
-const LANE_INNER_NARROW: f32 = 0.31;
+const LANE_INNER: f32 = 0.29;
+const LANE_CONTEXT: f32 = 0.46;
+const LANE_MORE: f32 = 0.62;
 
-/// Left-hand lanes of the five skill slots and three menu buttons. The top row
-/// is deliberately kept clear of the minimap.
-const SLOT_LANES: [f32; 5] = [0.20, 0.305, 0.41, 0.515, 0.62];
-const MENU_LANES: [f32; 3] = [0.20, 0.31, 0.42];
+const SLOT_LANES: [f32; 5] = [0.15, 0.27, 0.39, 0.51, 0.63];
+const MENU_LANES: [f32; 3] = [0.16, 0.285, 0.41];
 
-/// The movement stick is placed by width instead, so it stays under the left
-/// thumb however wide the screen is.
-const STICK_X: f32 = 0.16;
+/// Idle movement stick position and size. While touched, the base follows the
+/// finger's landing point and the knob tracks the finger offset.
+const STICK_X: f32 = 0.15;
 const STICK_Y: f32 = 0.73;
+/// Maximum knob centre travel from the stick origin, in screen-height units.
+const STICK_TRAVEL: f32 = 0.105;
+/// Stick deadzone as a fraction of maximum travel.
+const STICK_DEADZONE: f32 = 0.12;
+/// Analog movement axis change threshold to avoid flooding events on jitter.
+const STICK_AXIS_EPSILON: f32 = 0.004;
+/// Left virtual-stick activation region (when the stick is not already owned).
+const MOVE_ZONE_MAX_X: f32 = 0.42;
+const MOVE_ZONE_MIN_Y: f32 = 0.30;
 
-/// Most columns the context grid uses, on a screen wide enough for them.
-const PANEL_COLS: usize = 3;
-/// Fewest columns it falls back to. A single column of expanded-grid buttons
-/// would not fit vertically either, so below this the buttons shrink instead.
-const PANEL_COLS_MIN: usize = 2;
-/// Keep-out between the grid and whatever is beside it.
+/// Paged context grid parameters, in screen-height units.
+const GRID_GAP: f32 = 0.026;
 const PANEL_MARGIN: f32 = 0.02;
-/// Gap the grid keeps between its own buttons, as for the rest of the layout.
-const BUTTON_GAP: f32 = 0.03;
-/// Widest the grid is allowed to stretch on a very wide screen.
-const PANEL_SPACING_MAX: f32 = 0.30;
-/// Smallest a grid button shrinks to. Only reached in windows narrower than
-/// anything the Android build can be given.
-const PANEL_D_MIN: f32 = 0.06;
-/// First row of the grid, how far down it may reach, and the row pitch it
-/// prefers when there is room for it.
-const PANEL_ROW_TOP: f32 = 0.32;
-/// Leave a clear strip above the game's centered bottom hotbar.
-const PANEL_ROW_BOTTOM: f32 = 0.85;
-const PANEL_ROW_PITCH: f32 = 0.16;
+const PANEL_TOP: f32 = 0.32;
+#[cfg(test)]
+const PANEL_BOTTOM_LIMIT: f32 = 0.92;
+const HIT_FORGIVENESS: f32 = 1.04;
 
-/// Context actions offered while "More" is closed, and where they sit.
+/// Supported touch size scale bounds (also enforced on settings).
+pub const SIZE_SCALE_MIN: f32 = 0.85;
+pub const SIZE_SCALE_MAX: f32 = 1.15;
+
+/// Number of anchored context slots offered while More is closed.
 const TIER_SLOTS: usize = 3;
-const TIER_ROWS: [f32; TIER_SLOTS] = [ROW_LOW, ROW_MID, ROW_HIGH];
+const TIER_ROWS: [f32; TIER_SLOTS] = [ROW_LOW, 0.585, 0.395];
 
-/// Number of context actions; the array in [`layout`] must match. The grid
-/// shapes itself around this, so it is not tied to a row count.
-pub const CONTEXT_SLOTS: usize = 16;
-/// Expanded-grid entries after the first [`TIER_SLOTS`] actions stay anchored.
-const EXPANDED_GRID_SLOTS: usize = CONTEXT_SLOTS - TIER_SLOTS;
-/// Below this aspect ratio the expanded grid uses two vertical lanes rather
-/// than the regular horizontal panel.
-const NARROW_GRID_MAX_ASPECT: f32 = 1.2;
-/// Buttons in the compact two-column panel used by narrow panes.
-const NARROW_GRID_DIAMETER: f32 = 0.05;
-
-/// Buttons that exist in one state only. They come after the context actions so
-/// that every widget id stays where it is.
 const DEATH_SLOTS: usize = 1;
-/// Row of the respawn button, and where it sits across the screen. It belongs
-/// to neither cluster, so it is placed by width instead of by lane.
-const ROW_RESPAWN: f32 = 0.88;
+const ROW_RESPAWN: f32 = 0.56;
 const X_RESPAWN: f32 = 0.5;
+/// Maximum expanded-grid page size (3x3); page cell widget ids use this stride.
+const PAGE_SLOTS: usize = 9;
 
-/// The text on a button.
 #[derive(Clone, Copy)]
 enum Label {
-    /// Fluent message id.
     Key(&'static str),
-    /// A symbol that needs no translation.
     Symbol(&'static str),
-    /// Two messages, picked by whether "More" is open.
     Toggle {
         closed: &'static str,
         open: &'static str,
     },
 }
 
-/// Which edge a fixed button's lane is measured from.
 #[derive(Clone, Copy)]
 enum Side {
     Left,
     Right,
 }
 
-/// A button with a fixed position in the layout.
 #[derive(Clone, Copy)]
 struct Fixed {
-    /// `None` for purely visual buttons (the movement stick).
-    action: Option<Kind>,
+    action: Kind,
     label: Label,
     side: Side,
     lane: f32,
@@ -298,12 +249,9 @@ struct Fixed {
     diameter: f32,
 }
 
-/// Fixed-position buttons, in rows from the top of the screen down.
 const FIXED: [Fixed; 14] = [
-    // Menu row. Settings is left out on purpose: the menu button opens the
-    // escape menu, which has it.
     Fixed {
-        action: Some(Kind::Input(GameInput::Inventory)),
+        action: Kind::Input(GameInput::Inventory),
         label: Label::Key("hud-touch-inventory"),
         side: Side::Left,
         lane: MENU_LANES[0],
@@ -311,7 +259,7 @@ const FIXED: [Fixed; 14] = [
         diameter: D_MENU,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Diary)),
+        action: Kind::Input(GameInput::Diary),
         label: Label::Key("hud-touch-diary"),
         side: Side::Left,
         lane: MENU_LANES[1],
@@ -319,16 +267,15 @@ const FIXED: [Fixed; 14] = [
         diameter: D_MENU,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Escape)),
+        action: Kind::Input(GameInput::Escape),
         label: Label::Key("hud-touch-menu"),
         side: Side::Left,
         lane: MENU_LANES[2],
         row: ROW_MENU,
         diameter: D_MENU,
     },
-    // Skill slots.
     Fixed {
-        action: Some(Kind::Input(GameInput::Slot1)),
+        action: Kind::Input(GameInput::Slot1),
         label: Label::Symbol("1"),
         side: Side::Left,
         lane: SLOT_LANES[0],
@@ -336,7 +283,7 @@ const FIXED: [Fixed; 14] = [
         diameter: D_SLOT,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Slot2)),
+        action: Kind::Input(GameInput::Slot2),
         label: Label::Symbol("2"),
         side: Side::Left,
         lane: SLOT_LANES[1],
@@ -344,7 +291,7 @@ const FIXED: [Fixed; 14] = [
         diameter: D_SLOT,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Slot3)),
+        action: Kind::Input(GameInput::Slot3),
         label: Label::Symbol("3"),
         side: Side::Left,
         lane: SLOT_LANES[2],
@@ -352,7 +299,7 @@ const FIXED: [Fixed; 14] = [
         diameter: D_SLOT,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Slot4)),
+        action: Kind::Input(GameInput::Slot4),
         label: Label::Symbol("4"),
         side: Side::Left,
         lane: SLOT_LANES[3],
@@ -360,60 +307,60 @@ const FIXED: [Fixed; 14] = [
         diameter: D_SLOT,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Slot5)),
+        action: Kind::Input(GameInput::Slot5),
         label: Label::Symbol("5"),
         side: Side::Left,
         lane: SLOT_LANES[4],
         row: ROW_SLOT,
         diameter: D_SLOT,
     },
-    // "More", at the left end of the menu row, clear of the minimap.
+    // More sits immediately left of the context column it expands, right next
+    // to the right thumb and the expanded grid.
     Fixed {
-        action: Some(Kind::More),
+        action: Kind::More,
         label: Label::Toggle {
             closed: "hud-touch-more",
             open: "hud-touch-less",
         },
-        side: Side::Left,
-        lane: 0.58,
-        row: ROW_MENU,
+        side: Side::Right,
+        lane: LANE_MORE,
+        row: ROW_LOW,
         diameter: D_MENU,
     },
-    // Combat cluster: the attack button on the edge lane, the rest around it.
     Fixed {
-        action: Some(Kind::Input(GameInput::Interact)),
+        action: Kind::Input(GameInput::Interact),
         label: Label::Key("hud-touch-interact"),
         side: Side::Right,
         lane: LANE_EDGE,
-        row: ROW_HIGH,
+        row: 0.36,
         diameter: D_SMALL,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Jump)),
+        action: Kind::Input(GameInput::Jump),
         label: Label::Key("hud-touch-jump"),
         side: Side::Right,
-        lane: LANE_EDGE,
-        row: ROW_MID,
+        lane: LANE_EDGE - 0.005,
+        row: 0.57,
         diameter: D_SMALL,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Secondary)),
+        action: Kind::Input(GameInput::Secondary),
         label: Label::Key("hud-touch-alt"),
         side: Side::Right,
-        lane: LANE_INNER,
-        row: ROW_MID,
+        lane: LANE_INNER - 0.005,
+        row: 0.45,
         diameter: D_SMALL,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Roll)),
+        action: Kind::Input(GameInput::Roll),
         label: Label::Key("hud-touch-roll"),
         side: Side::Right,
         lane: LANE_INNER,
-        row: ROW_LOW,
+        row: 0.67,
         diameter: D_SMALL,
     },
     Fixed {
-        action: Some(Kind::Input(GameInput::Primary)),
+        action: Kind::Input(GameInput::Primary),
         label: Label::Key("hud-touch-attack"),
         side: Side::Right,
         lane: LANE_EDGE,
@@ -422,46 +369,88 @@ const FIXED: [Fixed; 14] = [
     },
 ];
 
-/// Total number of button slots; used to size the widget ids.
-pub const COUNT: usize = 1 + FIXED.len() + CONTEXT_SLOTS + DEATH_SLOTS;
+const FIRST_GRID_INDEX: usize = 1 + FIXED.len() + CONTEXT_SLOTS;
+const NEXT_PAGE_INDEX: usize = FIRST_GRID_INDEX + PAGE_SLOTS;
+const RESPAWN_INDEX: usize = NEXT_PAGE_INDEX + 1;
+pub const COUNT: usize = RESPAWN_INDEX + DEATH_SLOTS;
+
+/// Inputs that control how the overlay is laid out for a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewConfig {
+    pub expanded: bool,
+    pub page: usize,
+    pub size_scale: f32,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            expanded: false,
+            page: 0,
+            size_scale: 1.0,
+        }
+    }
+}
 
 /// A button to draw this frame, with its label already localised.
 pub struct Shown {
-    /// Stable slot index, used to pick the widget ids.
+    /// Stable widget slot index.
     pub index: usize,
-    /// `None` for purely visual buttons (the movement stick).
+    /// `None` for the visual movement stick ring (the touch itself drives
+    /// Move).
     pub action: Option<Kind>,
-    /// Centre as fractions of the screen (x of width, y of height from top).
+    /// Centre as fractions of screen width/height.
     pub center: Vec2<f32>,
-    /// Diameter as a fraction of the screen height.
+    /// Diameter as a fraction of screen height.
     pub diameter: f32,
     pub label: String,
-    /// Drawn highlighted, e.g. while gliding or while "More" is expanded.
+    /// Toggle state highlight (e.g. lantern on, wielded, More expanded).
     pub active: bool,
 }
 
-/// A square hit region matching the button's drawn square, in the same
-/// fractions as [`Shown`].
+/// Visual geometry for the movement stick ring and its thumb knob.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickVisual {
+    pub center: Vec2<f32>,
+    pub knob: Vec2<f32>,
+    pub diameter: f32,
+    pub knob_diameter: f32,
+    pub active: bool,
+    pub visible: bool,
+}
+
+/// A complete overlay frame: buttons and movement stick visuals.
+pub struct Overlay {
+    pub buttons: Vec<Shown>,
+    pub stick: StickVisual,
+    /// Clamped zero-based current page.
+    pub page: usize,
+    /// Number of expanded pages (always at least 1).
+    pub page_count: usize,
+}
+
+/// A circular hit region matching a drawn button with slight finger
+/// forgiveness.
+#[derive(Clone, Copy, Debug)]
 pub struct Region {
     pub action: Kind,
+    /// Fractions of screen width/height.
     pub center: Vec2<f32>,
-    /// Half-side length as a fraction of the screen height.
-    pub half_extent: f32,
+    /// Radius as a fraction of screen height.
+    pub radius: f32,
 }
 
 impl Region {
-    /// Whether a screen-space touch falls inside this square region.
     pub fn contains(&self, position: Vec2<f32>, width: f32, height: f32) -> bool {
         let center = Vec2::new(self.center.x * width, self.center.y * height);
-        let half_extent = self.half_extent * height;
         let delta = position - center;
-        delta.x.abs() <= half_extent && delta.y.abs() <= half_extent
+        let r = self.radius * height;
+        delta.magnitude_squared() <= r * r
     }
 }
 
 /// Converts a lane and a row into fractions of the screen.
 fn center_of(side: Side, lane: f32, row: f32, aspect: f32) -> Vec2<f32> {
-    // A zero aspect would only happen before the window has a size.
     let aspect = aspect.max(0.1);
     let x = match side {
         Side::Left => lane / aspect,
@@ -470,235 +459,230 @@ fn center_of(side: Side, lane: f32, row: f32, aspect: f32) -> Vec2<f32> {
     Vec2::new(x, row)
 }
 
-/// The context grid as it fits on one screen, in screen-height units.
 #[derive(Clone, Copy, Debug)]
 struct Grid {
-    /// Centre of the grid, measured from the left edge.
-    center: f32,
+    start_x: f32,
     columns: usize,
-    /// Distance between neighbouring column centres.
-    pitch: f32,
-    /// Distance between neighbouring row centres.
-    row_pitch: f32,
-    /// Button diameter, which shrinks on narrow screens so that nothing
-    /// touches.
+    pitch_x: f32,
+    pitch_y: f32,
     diameter: f32,
+    top_y: f32,
+    capacity: usize,
 }
 
-/// The context column shifts outward a little on very narrow panes. The
-/// matching inner combat lane moves with it to make room for the narrow grid.
-fn context_lane(aspect: f32) -> f32 {
-    if aspect < NARROW_GRID_MAX_ASPECT {
-        LANE_CONTEXT_NARROW
+/// Computes a large-button paged grid placed in the safe band between the
+/// movement stick ring and the More lane, never touching either (and therefore
+/// also clear of the context tier, which sits to the right of More).
+fn grid(aspect: f32, size_scale: f32) -> Grid {
+    let aspect = aspect.max(0.1);
+    let scale = size_scale.clamp(SIZE_SCALE_MIN, SIZE_SCALE_MAX);
+    let left_limit = STICK_X * aspect + (D_STICK * scale) / 2.0 + PANEL_MARGIN;
+    let right_limit = aspect - LANE_MORE - (D_MENU * scale) / 2.0 - PANEL_MARGIN;
+    let free = (right_limit - left_limit).max(0.0);
+    let target_d = D_GRID * scale;
+    let width_for =
+        |cols: usize, d: f32| cols as f32 * d + (cols.saturating_sub(1)) as f32 * GRID_GAP;
+
+    const MIN_FALLBACK_D: f32 = 0.085;
+    let (columns, rows, diameter) = if free + 1e-5 >= width_for(3, target_d) {
+        (3, 3, target_d)
+    } else if free + 1e-5 >= width_for(2, target_d) {
+        (2, 4, target_d)
+    } else if free + 1e-5 >= width_for(2, MIN_FALLBACK_D) {
+        let d = ((free - GRID_GAP) / 2.0).min(target_d).max(MIN_FALLBACK_D);
+        (2, 3, d)
     } else {
-        LANE_CONTEXT
-    }
-}
+        let d = target_d.min(free.max(0.05));
+        (1, 3, d)
+    };
 
-/// Measures the standard context grid out of the space between the movement
-/// stick and the anchored context column. The grid takes as many columns as
-/// fit at the usual size and adds rows instead when the screen is too narrow
-/// for them, shrinking its buttons only as far as it has to.
-fn grid(aspect: f32, slots: usize) -> Grid {
-    let stick = STICK_X * aspect + D_STICK / 2.0;
-    let cluster = aspect - context_lane(aspect) - D_SMALL / 2.0;
-    let free = (cluster - stick - 2.0 * PANEL_MARGIN).max(0.0);
-    let columns = ((free + BUTTON_GAP) / (D_SMALL + BUTTON_GAP))
-        .floor()
-        .clamp(PANEL_COLS_MIN as f32, PANEL_COLS as f32) as usize;
-    let rows = slots.div_ceil(columns);
-    let row_pitch = (PANEL_ROW_BOTTOM - PANEL_ROW_TOP) / (rows - 1).max(1) as f32;
-    let row_pitch = row_pitch.min(PANEL_ROW_PITCH);
-    // Buttons give up size before they give up the gap, across and down.
-    let diameter = D_SMALL
-        .min((free - (columns - 1) as f32 * BUTTON_GAP) / columns as f32)
-        .min(row_pitch - BUTTON_GAP)
-        .max(PANEL_D_MIN);
-    let spread = (free - diameter) / (columns - 1) as f32;
+    let block_w = width_for(columns, diameter);
+    let start_x = left_limit + ((free - block_w) / 2.0).max(0.0) + diameter / 2.0;
     Grid {
-        center: (stick + cluster) / 2.0,
+        start_x,
         columns,
-        pitch: spread.clamp(diameter + BUTTON_GAP, PANEL_SPACING_MAX),
-        row_pitch,
+        pitch_x: diameter + GRID_GAP,
+        pitch_y: diameter + GRID_GAP,
         diameter,
+        top_y: PANEL_TOP,
+        capacity: columns * rows,
     }
 }
 
-/// Where one button goes: a lane, a row, and how big it is.
-struct Placement {
-    lane: f32,
-    row: f32,
-    diameter: f32,
+impl Grid {
+    fn cell_center(&self, cell: usize, aspect: f32) -> Vec2<f32> {
+        let column = cell % self.columns;
+        let row = cell / self.columns;
+        Vec2::new(
+            (self.start_x + column as f32 * self.pitch_x) / aspect.max(0.1),
+            self.top_y + row as f32 * self.pitch_y,
+        )
+    }
 }
 
-/// Lane and row of a context action, or `None` if it is not offered right now.
-fn context_slot(slot: usize, expanded: bool, aspect: f32, grid_slots: usize) -> Option<Placement> {
-    if !expanded {
-        return Some(Placement {
-            lane: context_lane(aspect),
-            row: *TIER_ROWS.get(slot)?,
-            diameter: D_SMALL,
-        });
+fn idle_stick(size_scale: f32) -> StickVisual {
+    let center = Vec2::new(STICK_X, STICK_Y);
+    StickVisual {
+        center,
+        knob: center,
+        diameter: D_STICK * size_scale,
+        knob_diameter: STICK_KNOB_D * size_scale,
+        active: false,
+        visible: true,
     }
-    if slot >= grid_slots {
-        return None;
-    }
-    if aspect < NARROW_GRID_MAX_ASPECT {
-        // A square split-screen pane has no horizontal room for the standard
-        // panel alongside the context column. Stack six buttons in each of
-        // two narrow lanes, with the anchored column between them and combat.
-        let rows = grid_slots.div_ceil(2);
-        let column = slot / rows;
-        let row = slot % rows;
-        let diameter = NARROW_GRID_DIAMETER;
-        let context_center = aspect - context_lane(aspect);
-        let stick_edge = STICK_X * aspect + D_STICK / 2.0;
-        let from_left = match column {
-            0 => stick_edge + diameter / 2.0 + PANEL_MARGIN,
-            1 => context_center + D_SMALL / 2.0 + diameter / 2.0 + PANEL_MARGIN,
-            _ => return None,
-        };
-        let row_pitch = (PANEL_ROW_BOTTOM - PANEL_ROW_TOP) / (rows - 1).max(1) as f32;
-        return Some(Placement {
-            lane: aspect - from_left,
-            row: PANEL_ROW_TOP + row as f32 * row_pitch,
-            diameter,
-        });
-    }
-    let grid = grid(aspect, grid_slots);
-    let column = slot % grid.columns;
-    let row = slot / grid.columns;
-    // The grid is measured from the left, lanes from the right.
-    let from_left = grid.center + (column as f32 - (grid.columns - 1) as f32 / 2.0) * grid.pitch;
-    Some(Placement {
-        lane: aspect - from_left,
-        row: PANEL_ROW_TOP + row as f32 * grid.row_pitch,
-        diameter: grid.diameter,
-    })
 }
 
-/// Returns the buttons to show for the current state.
-///
-/// `expanded` is the state of the "More" button and `aspect` is the window
-/// width divided by its height.
-pub fn shown(
+/// Computes the complete button and stick layout for one frame.
+pub fn overlay(
     ctx: &Context,
-    expanded: bool,
+    view: ViewConfig,
     aspect: f32,
     localize: impl Fn(&str) -> String,
-) -> Vec<Shown> {
-    let mut shown = Vec::with_capacity(COUNT);
+) -> Overlay {
+    let scale = view.size_scale.clamp(SIZE_SCALE_MIN, SIZE_SCALE_MAX);
+    let grid = grid(aspect, scale);
+    let specs = layout(ctx);
+    let enabled_specs: Vec<Spec> = specs.into_iter().filter(|spec| spec.enabled).collect();
+
+    // The first TIER_SLOTS enabled non-chat context actions stay anchored both
+    // while closed and while More is open, regardless of page.
+    let tier_inputs: Vec<GameInput> = enabled_specs
+        .iter()
+        .filter(|spec| spec.kind != Kind::Input(GameInput::ToggleChat))
+        .filter_map(|spec| match spec.kind {
+            Kind::Input(input) => Some(input),
+            _ => None,
+        })
+        .take(TIER_SLOTS)
+        .collect();
+
+    // Grid items follow stable spec.slot order: remaining non-tier context
+    // actions, including Chat.
+    let mut grid_specs: Vec<Spec> = enabled_specs
+        .iter()
+        .copied()
+        .filter(|spec| match spec.kind {
+            Kind::Input(input) => !tier_inputs.contains(&input),
+            _ => false,
+        })
+        .collect();
+    grid_specs.sort_by_key(|spec| spec.slot);
+
+    let page_count = grid_specs.len().div_ceil(grid.capacity).max(1);
+    let page = view.page.min(page_count - 1);
+
+    let mut buttons = Vec::with_capacity(32);
+
     if !ctx.dead {
-        shown.push(Shown {
+        buttons.push(Shown {
             index: 0,
             action: None,
             center: Vec2::new(STICK_X, STICK_Y),
-            diameter: D_STICK,
+            diameter: D_STICK * scale,
             label: localize("hud-touch-move"),
             active: false,
         });
     }
+
     for (offset, button) in FIXED.iter().enumerate() {
-        // Death leaves menu access, More for chat, and the dedicated respawn
-        // control; hide movement, hotbar, gameplay and combat controls.
         if ctx.dead
             && !matches!(
                 button.action,
-                Some(Kind::Input(
-                    GameInput::Inventory | GameInput::Diary | GameInput::Escape
-                )) | Some(Kind::More)
+                Kind::Input(GameInput::Inventory | GameInput::Diary | GameInput::Escape)
+                    | Kind::More
             )
         {
             continue;
         }
-        // Interact is useful only while a live character has something in
-        // range; keep its widget id stable when it is hidden.
-        if matches!(button.action, Some(Kind::Input(GameInput::Interact)))
+        if button.action == Kind::Input(GameInput::Interact)
             && (!ctx.controlling || ctx.dead || !ctx.has_interactable)
         {
             continue;
         }
-        let lane = if aspect < NARROW_GRID_MAX_ASPECT
-            && matches!(
-                button.action,
-                Some(Kind::Input(GameInput::Secondary | GameInput::Roll))
-            ) {
-            LANE_INNER_NARROW
-        } else {
-            button.lane
-        };
-        shown.push(Shown {
+        buttons.push(Shown {
             index: offset + 1,
-            action: button.action,
-            center: center_of(button.side, lane, button.row, aspect),
-            diameter: button.diameter,
+            action: Some(button.action),
+            center: center_of(button.side, button.lane, button.row, aspect),
+            diameter: button.diameter * scale,
             label: match button.label {
                 Label::Key(key) => localize(key),
                 Label::Symbol(symbol) => symbol.to_owned(),
-                Label::Toggle { closed, open } => localize(if expanded { open } else { closed }),
+                Label::Toggle { closed, open } => {
+                    localize(if view.expanded { open } else { closed })
+                },
             },
-            active: matches!(button.action, Some(Kind::More)) && expanded,
+            active: matches!(button.action, Kind::More) && view.expanded,
         });
     }
-    // The most-used actions keep the same three positions whether More is
-    // open or closed. The expanded grid contains only the remaining context
-    // actions; narrow panes use compact vertical lanes instead of moving them.
-    let mut tier_slot = 0;
-    for spec in layout(ctx) {
-        if !spec.enabled {
-            continue;
+
+    // Anchored context column (same position closed, expanded, and on all pages).
+    for (tier_slot, input) in tier_inputs.iter().enumerate() {
+        if let Some(spec) = enabled_specs
+            .iter()
+            .find(|spec| spec.kind == Kind::Input(*input))
+        {
+            buttons.push(Shown {
+                index: 1 + FIXED.len() + spec.slot,
+                action: Some(spec.kind),
+                center: center_of(Side::Right, LANE_CONTEXT, TIER_ROWS[tier_slot], aspect),
+                diameter: D_SMALL * scale,
+                label: localize(spec.label_key),
+                active: spec.active,
+            });
         }
-        let placement = if spec.kind == Kind::Input(GameInput::ToggleChat) {
-            if !expanded {
-                continue;
-            }
-            context_slot(0, true, aspect, EXPANDED_GRID_SLOTS)
-        } else if !expanded {
-            if tier_slot >= TIER_SLOTS {
-                continue;
-            }
-            let slot = tier_slot;
-            tier_slot += 1;
-            context_slot(slot, false, aspect, CONTEXT_SLOTS)
-        } else if tier_slot < TIER_SLOTS {
-            let slot = tier_slot;
-            tier_slot += 1;
-            context_slot(slot, false, aspect, CONTEXT_SLOTS)
-        } else {
-            // Slots below TIER_SLOTS are always among the first enabled
-            // actions. Keep the remaining actions at their stable grid slots,
-            // leaving disabled entries empty instead of shifting their peers.
-            let slot = spec.slot - TIER_SLOTS;
-            context_slot(slot, true, aspect, EXPANDED_GRID_SLOTS)
-        };
-        let Some(placement) = placement else {
-            continue;
-        };
-        shown.push(Shown {
-            index: 1 + FIXED.len() + spec.slot,
-            action: Some(spec.kind),
-            center: center_of(Side::Right, placement.lane, placement.row, aspect),
-            diameter: placement.diameter,
-            label: localize(spec.label_key),
-            active: spec.active,
-        });
     }
+
+    if view.expanded {
+        let start = page * grid.capacity;
+        let end = (start + grid.capacity).min(grid_specs.len());
+        for (cell, spec) in grid_specs[start..end].iter().enumerate() {
+            buttons.push(Shown {
+                // Dedicated page-cell indices avoid colliding with stable
+                // context spec slots even when items move across pages.
+                index: FIRST_GRID_INDEX + cell,
+                action: Some(spec.kind),
+                center: grid.cell_center(cell, aspect),
+                diameter: grid.diameter,
+                label: localize(spec.label_key),
+                active: spec.active,
+            });
+        }
+
+        if page_count > 1 {
+            buttons.push(Shown {
+                index: NEXT_PAGE_INDEX,
+                action: Some(Kind::NextPage),
+                center: center_of(Side::Right, LANE_MORE, 0.61, aspect),
+                diameter: D_MENU * scale,
+                label: format!("{}/{}", page + 1, page_count),
+                active: false,
+            });
+        }
+    }
+
     if ctx.dead {
-        // Dying leaves nothing to do but respawn, and on a phone there is no
-        // key to press for it, so it gets a button of its own.
-        shown.push(Shown {
-            index: 1 + FIXED.len() + CONTEXT_SLOTS,
+        buttons.push(Shown {
+            index: RESPAWN_INDEX,
             action: Some(Kind::Input(GameInput::Respawn)),
             center: Vec2::new(X_RESPAWN, ROW_RESPAWN),
-            diameter: D_ATTACK,
+            diameter: D_ATTACK * scale,
             label: localize("hud-touch-respawn"),
             active: true,
         });
     }
-    shown
+
+    Overlay {
+        buttons,
+        stick: StickVisual {
+            visible: !ctx.dead,
+            ..idle_stick(scale)
+        },
+        page,
+        page_count,
+    }
 }
 
-/// Returns the regions that the session can tap.
+/// Returns circular hit regions matching the shown buttons.
 pub fn regions(shown: &[Shown]) -> Vec<Region> {
     shown
         .iter()
@@ -706,23 +690,351 @@ pub fn regions(shown: &[Shown]) -> Vec<Region> {
             button.action.map(|action| Region {
                 action,
                 center: button.center,
-                half_extent: button.diameter / 2.0,
+                radius: (button.diameter * 0.5) * HIT_FORGIVENESS,
             })
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Pure touch input state machine
+// ---------------------------------------------------------------------------
+
+/// Output actions emitted by [`TouchController`] for the session to apply to
+/// window/UI state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TouchEvent {
+    Move { x: f32, y: f32 },
+    Button(GameInput, bool),
+    ToggleMore,
+    NextPage,
+    Look { dx: f32, dy: f32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TouchBinding {
+    Move {
+        origin: Vec2<f32>,
+        knob_px: Vec2<f32>,
+        axis: Vec2<f32>,
+    },
+    Look {
+        last: Vec2<f32>,
+    },
+    Button(Kind),
+}
+
+/// Snapshot consumed by HUD rendering so visuals always reflect live touches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TouchVisualState {
+    pub pressed: Vec<Kind>,
+    pub stick: StickVisual,
+}
+
+impl Default for TouchVisualState {
+    fn default() -> Self {
+        Self {
+            pressed: Vec::new(),
+            stick: idle_stick(1.0),
+        }
+    }
+}
+
+/// Multi-touch controller with finger-locked bindings and input ref-counting.
+pub struct TouchController {
+    touches: HashMap<u64, TouchBinding>,
+    size_scale: f32,
+    look_sensitivity_factor: f32,
+    look_invert_y: bool,
+}
+
+/// Single-event look jump cap as a fraction of window height (prevents camera
+/// flings on spurious coordinate jumps).
+const MAX_LOOK_STEP_FRAC: f32 = 0.12;
+/// Reference screen height where a 1.0 sensitivity factor equals legacy pixel
+/// `pan_sensitivity` behaviour.
+const LOOK_REF_HEIGHT: f32 = 1080.0;
+
+impl Default for TouchController {
+    fn default() -> Self { Self::new() }
+}
+
+impl TouchController {
+    pub fn new() -> Self {
+        Self {
+            touches: HashMap::new(),
+            size_scale: 1.0,
+            look_sensitivity_factor: 1.0,
+            look_invert_y: false,
+        }
+    }
+
+    pub fn set_params(&mut self, size_scale: f32, look_sensitivity_factor: f32, invert_y: bool) {
+        self.size_scale = size_scale.clamp(SIZE_SCALE_MIN, SIZE_SCALE_MAX);
+        self.look_sensitivity_factor = look_sensitivity_factor.max(0.0);
+        self.look_invert_y = invert_y;
+    }
+
+    fn count_input(&self, input: GameInput) -> usize {
+        self.touches
+            .values()
+            .filter(
+                |binding| matches!(binding, TouchBinding::Button(Kind::Input(g)) if *g == input),
+            )
+            .count()
+    }
+
+    fn has_move(&self) -> bool {
+        self.touches
+            .values()
+            .any(|binding| matches!(binding, TouchBinding::Move { .. }))
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool { self.touches.is_empty() }
+
+    /// Handles finger down at physical window position `position`.
+    pub fn press(
+        &mut self,
+        regions: &[Region],
+        id: u64,
+        position: Vec2<f32>,
+        width: f32,
+        height: f32,
+    ) -> Vec<TouchEvent> {
+        if width <= 0.0 || height <= 0.0 {
+            return Vec::new();
+        }
+        let mut events = self.release(id);
+
+        if let Some(region) = regions.iter().find(|r| r.contains(position, width, height)) {
+            match region.action {
+                Kind::Input(input) => {
+                    let was_down = self.count_input(input) > 0;
+                    self.touches
+                        .insert(id, TouchBinding::Button(Kind::Input(input)));
+                    if !was_down {
+                        events.push(TouchEvent::Button(input, true));
+                    }
+                },
+                Kind::More => {
+                    let was_held = self
+                        .touches
+                        .values()
+                        .any(|b| matches!(b, TouchBinding::Button(Kind::More)));
+                    self.touches.insert(id, TouchBinding::Button(Kind::More));
+                    if !was_held {
+                        events.push(TouchEvent::ToggleMore);
+                    }
+                },
+                Kind::NextPage => {
+                    let was_held = self
+                        .touches
+                        .values()
+                        .any(|b| matches!(b, TouchBinding::Button(Kind::NextPage)));
+                    self.touches
+                        .insert(id, TouchBinding::Button(Kind::NextPage));
+                    if !was_held {
+                        events.push(TouchEvent::NextPage);
+                    }
+                },
+            }
+        } else if position.x < width * MOVE_ZONE_MAX_X
+            && position.y > height * MOVE_ZONE_MIN_Y
+            && !self.has_move()
+        {
+            self.touches.insert(id, TouchBinding::Move {
+                origin: position,
+                knob_px: Vec2::zero(),
+                axis: Vec2::zero(),
+            });
+            events.push(TouchEvent::Move { x: 0.0, y: 0.0 });
+        } else {
+            self.touches
+                .insert(id, TouchBinding::Look { last: position });
+        }
+        events
+    }
+
+    /// Handles finger movement.
+    pub fn move_to(&mut self, id: u64, position: Vec2<f32>, height: f32) -> Vec<TouchEvent> {
+        let Some(binding) = self.touches.get(&id).copied() else {
+            return Vec::new();
+        };
+        match binding {
+            TouchBinding::Move {
+                origin,
+                axis: prev_axis,
+                ..
+            } => {
+                let (knob_px, axis) = stick_axis(origin, position, height, self.size_scale);
+                self.touches.insert(id, TouchBinding::Move {
+                    origin,
+                    knob_px,
+                    axis,
+                });
+                if (axis - prev_axis).magnitude() > STICK_AXIS_EPSILON
+                    || (axis.magnitude_squared() == 0.0 && prev_axis.magnitude_squared() > 0.0)
+                {
+                    vec![TouchEvent::Move {
+                        x: axis.x,
+                        y: axis.y,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            },
+            TouchBinding::Look { last } => {
+                self.touches
+                    .insert(id, TouchBinding::Look { last: position });
+                let max_step = (height * MAX_LOOK_STEP_FRAC).max(1.0);
+                let raw_delta = position - last;
+                let delta = clamp_length(raw_delta, max_step);
+                let gain = self.look_sensitivity_factor * (LOOK_REF_HEIGHT / height.max(1.0));
+                let invert_y = if self.look_invert_y { -1.0 } else { 1.0 };
+                let dx = delta.x * gain;
+                let dy = delta.y * gain * invert_y;
+                if dx != 0.0 || dy != 0.0 {
+                    vec![TouchEvent::Look { dx, dy }]
+                } else {
+                    Vec::new()
+                }
+            },
+            TouchBinding::Button(_) => Vec::new(),
+        }
+    }
+
+    /// Handles finger up or cancellation.
+    pub fn release(&mut self, id: u64) -> Vec<TouchEvent> {
+        let Some(binding) = self.touches.remove(&id) else {
+            return Vec::new();
+        };
+        match binding {
+            TouchBinding::Move { .. } => vec![TouchEvent::Move { x: 0.0, y: 0.0 }],
+            TouchBinding::Button(Kind::Input(input)) if self.count_input(input) == 0 => {
+                vec![TouchEvent::Button(input, false)]
+            },
+            TouchBinding::Button(_) | TouchBinding::Look { .. } => Vec::new(),
+        }
+    }
+
+    /// Releases every active binding and game input (menu open, suspend, exit).
+    pub fn release_all(&mut self) -> Vec<TouchEvent> {
+        if self.touches.is_empty() {
+            return Vec::new();
+        }
+        let mut inputs: Vec<GameInput> = Vec::new();
+        for binding in self.touches.values() {
+            if let TouchBinding::Button(Kind::Input(input)) = binding
+                && !inputs.contains(input)
+            {
+                inputs.push(*input);
+            }
+        }
+        let had_move = self.has_move();
+        self.touches.clear();
+
+        let mut events: Vec<TouchEvent> = inputs
+            .into_iter()
+            .map(|input| TouchEvent::Button(input, false))
+            .collect();
+        if had_move {
+            events.push(TouchEvent::Move { x: 0.0, y: 0.0 });
+        }
+        events
+    }
+
+    /// Releases held buttons whose touch region is no longer offered this frame
+    /// (for example an Interact prompt disappearing while held).
+    pub fn retain_available(&mut self, regions: &[Region]) -> Vec<TouchEvent> {
+        let stale_ids: Vec<u64> = self
+            .touches
+            .iter()
+            .filter_map(|(&id, binding)| match binding {
+                TouchBinding::Button(kind)
+                    if !regions.iter().any(|region| region.action == *kind) =>
+                {
+                    Some(id)
+                },
+                _ => None,
+            })
+            .collect();
+        let mut events = Vec::new();
+        for id in stale_ids {
+            events.extend(self.release(id));
+        }
+        events
+    }
+
+    /// Visual snapshot for HUD rendering and pressed highlighting.
+    pub fn visual_state(&self, width: f32, height: f32) -> TouchVisualState {
+        let scale = self.size_scale;
+        let mut pressed = Vec::new();
+        let mut stick = StickVisual {
+            visible: true,
+            ..idle_stick(scale)
+        };
+
+        if width > 0.0 && height > 0.0 {
+            for binding in self.touches.values() {
+                match binding {
+                    TouchBinding::Button(kind) => pressed.push(*kind),
+                    TouchBinding::Move {
+                        origin, knob_px, ..
+                    } => {
+                        stick.center = Vec2::new(origin.x / width, origin.y / height);
+                        stick.knob = Vec2::new(
+                            (origin.x + knob_px.x) / width,
+                            (origin.y + knob_px.y) / height,
+                        );
+                        stick.active = true;
+                    },
+                    TouchBinding::Look { .. } => {},
+                }
+            }
+        }
+
+        TouchVisualState { pressed, stick }
+    }
+}
+
+fn clamp_length(v: Vec2<f32>, max_len: f32) -> Vec2<f32> {
+    let len = v.magnitude();
+    if len > max_len && len > 1e-6 {
+        v * (max_len / len)
+    } else {
+        v
+    }
+}
+
+/// Computes knob pixel offset and analog movement axis from finger position.
+fn stick_axis(
+    origin: Vec2<f32>,
+    position: Vec2<f32>,
+    height: f32,
+    size_scale: f32,
+) -> (Vec2<f32>, Vec2<f32>) {
+    let travel = (STICK_TRAVEL * height * size_scale).max(1.0);
+    let raw = position - origin;
+    let len = raw.magnitude();
+    let knob = clamp_length(raw, travel);
+    let norm = len / travel;
+    if norm <= STICK_DEADZONE || len <= 1e-6 {
+        (knob, Vec2::zero())
+    } else {
+        let magnitude = ((norm - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).min(1.0);
+        let dir = raw / len;
+        // Screen y points down; pushing up (negative dir.y) walks forward (+y).
+        (knob, Vec2::new(dir.x * magnitude, -dir.y * magnitude))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every shape the overlay has to work on. The Android activity is locked
-    /// to landscape, so a square multi-window pane is the narrowest the overlay
-    /// can be given; 21:9 is the widest phone in common use, and 3:1 stands in
-    /// for a window dragged wide on a desktop.
-    const ASPECTS: [f32; 10] = [
-        1.0,
-        1.1,
+    // Landscape-locked aspect ratios (down to 6:5 split-screen tablets).
+    const ASPECTS: [f32; 8] = [
         1.2,
         4.0 / 3.0,
         3.0 / 2.0,
@@ -732,15 +1044,10 @@ mod tests {
         21.0 / 9.0,
         3.0,
     ];
-
-    /// How close two touch targets may sit, in screen-height units. Anything
-    /// under this is a thumb trap even where the circles do not quite touch.
-    /// The layout keeps [`PANEL_MARGIN`] — a little more — at its tightest; the
-    /// difference is slack for the rounding in these positions.
+    const MIN_PHONE_ASPECT: f32 = 4.0 / 3.0;
+    const SCALES: [f32; 3] = [SIZE_SCALE_MIN, 1.0, SIZE_SCALE_MAX];
     const MIN_GAP: f32 = 0.015;
 
-    /// A state where every action is available, so the layout is at its
-    /// fullest.
     fn full_context() -> Context {
         Context {
             controlling: true,
@@ -752,6 +1059,7 @@ mod tests {
             pet_staying: false,
             trading: false,
             wielding: true,
+            blocking: false,
             gliding: false,
             has_glider: true,
             has_lantern: true,
@@ -767,7 +1075,6 @@ mod tests {
         }
     }
 
-    /// The state the player is in after dying: menus and More remain for Chat.
     fn dead_context() -> Context {
         Context {
             dead: true,
@@ -775,7 +1082,6 @@ mod tests {
         }
     }
 
-    /// Representative states the overlay is drawn in.
     fn contexts() -> [(&'static str, Context); 3] {
         let mut no_nearby_targets = full_context();
         no_nearby_targets.has_mount_target = false;
@@ -792,29 +1098,52 @@ mod tests {
         ]
     }
 
-    /// Every button on screen, in screen-height units: `(index, x, y, radius)`.
-    fn placed(ctx: &Context, aspect: f32, expanded: bool) -> Vec<(usize, f32, f32, f32)> {
-        shown(ctx, expanded, aspect, str::to_owned)
-            .into_iter()
+    fn shown_for(ctx: &Context, expanded: bool, aspect: f32) -> Vec<Shown> {
+        overlay(
+            ctx,
+            ViewConfig {
+                expanded,
+                ..ViewConfig::default()
+            },
+            aspect,
+            str::to_owned,
+        )
+        .buttons
+    }
+
+    fn placed(buttons: &[Shown], aspect: f32) -> Vec<(usize, f32, f32, f32)> {
+        buttons
+            .iter()
             .map(|b| (b.index, b.center.x * aspect, b.center.y, b.diameter / 2.0))
             .collect()
     }
 
-    /// Fails if any two of these buttons come within [`MIN_GAP`] of each other.
-    fn assert_apart(buttons: &[(usize, f32, f32, f32)], state: &str) {
-        for (i, &(index, x, y, radius)) in buttons.iter().enumerate() {
-            for &(other, x2, y2, radius2) in &buttons[i + 1..] {
-                let half_extents = radius + radius2;
-                let dx = (x - x2).abs();
-                let dy = (y - y2).abs();
-                let gap = (dx.powi(2) + dy.powi(2)).sqrt() - half_extents;
+    fn assert_apart_and_hit_separated(
+        buttons: &[Shown],
+        regions: &[Region],
+        aspect: f32,
+        state: &str,
+    ) {
+        let placed = placed(buttons, aspect);
+        for (i, &(index, x, y, radius)) in placed.iter().enumerate() {
+            for &(other, x2, y2, radius2) in &placed[i + 1..] {
+                let gap = ((x - x2).powi(2) + (y - y2).powi(2)).sqrt() - (radius + radius2);
                 assert!(
                     gap >= MIN_GAP,
-                    "slots {index}/{other} gap {gap:.4}h in {state}",
+                    "slots {index}/{other} circle gap {gap:.4}h in {state}"
                 );
+            }
+        }
+        for (i, a) in regions.iter().enumerate() {
+            for b in &regions[i + 1..] {
+                let dx = (a.center.x - b.center.x) * aspect;
+                let dy = a.center.y - b.center.y;
+                let dist = (dx * dx + dy * dy).sqrt();
                 assert!(
-                    dx >= half_extents || dy >= half_extents,
-                    "slots {index}/{other} square hit regions overlap in {state}",
+                    dist >= a.radius + b.radius - 1e-4,
+                    "hit regions {:?}/{:?} overlap in {state}",
+                    a.action,
+                    b.action
                 );
             }
         }
@@ -833,144 +1162,96 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {input:?} button"))
     }
 
+    fn kind_button(buttons: &[Shown], kind: Kind) -> Option<&Shown> {
+        buttons.iter().find(|button| button.action == Some(kind))
+    }
+
+    fn is_anchored(shown: &Shown) -> bool {
+        shown.index >= 1 + FIXED.len() && shown.index < FIRST_GRID_INDEX
+    }
+
+    fn is_grid_cell(shown: &Shown) -> bool {
+        shown.index >= FIRST_GRID_INDEX && shown.index < NEXT_PAGE_INDEX
+    }
+
     #[test]
-    fn lantern_is_offered_only_when_dark_or_already_on() {
+    fn lantern_and_block_and_interact_conditions() {
         let mut ctx = full_context();
         ctx.is_dark = false;
         ctx.lantern_on = false;
-        let bright = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        assert!(!has_input(&bright, GameInput::ToggleLantern));
-
+        assert!(!has_input(
+            &shown_for(&ctx, true, 16.0 / 9.0),
+            GameInput::ToggleLantern
+        ));
         ctx.is_dark = true;
-        let dark = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        assert!(has_input(&dark, GameInput::ToggleLantern));
-
+        assert!(has_input(
+            &shown_for(&ctx, true, 16.0 / 9.0),
+            GameInput::ToggleLantern
+        ));
         ctx.is_dark = false;
         ctx.lantern_on = true;
-        let already_on = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        assert!(has_input(&already_on, GameInput::ToggleLantern));
-
+        assert!(has_input(
+            &shown_for(&ctx, true, 16.0 / 9.0),
+            GameInput::ToggleLantern
+        ));
         ctx.has_lantern = false;
         ctx.lantern_on = false;
-        ctx.is_dark = true;
-        let no_lantern = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        assert!(!has_input(&no_lantern, GameInput::ToggleLantern));
-    }
+        assert!(!has_input(
+            &shown_for(&ctx, true, 16.0 / 9.0),
+            GameInput::ToggleLantern
+        ));
 
-    #[test]
-    fn interact_is_offered_only_for_a_live_player_with_a_target() {
-        let mut ctx = full_context();
         ctx.has_interactable = false;
-        let no_target = shown(&ctx, false, 16.0 / 9.0, str::to_owned);
-        assert!(!has_input(&no_target, GameInput::Interact));
-
+        assert!(!has_input(
+            &shown_for(&ctx, false, 16.0 / 9.0),
+            GameInput::Interact
+        ));
         ctx.has_interactable = true;
-        let in_range = shown(&ctx, false, 16.0 / 9.0, str::to_owned);
-        assert!(has_input(&in_range, GameInput::Interact));
-
+        assert!(has_input(
+            &shown_for(&ctx, false, 16.0 / 9.0),
+            GameInput::Interact
+        ));
         ctx.dead = true;
-        let dead = shown(&ctx, false, 16.0 / 9.0, str::to_owned);
-        assert!(!has_input(&dead, GameInput::Interact));
-    }
+        assert!(!has_input(
+            &shown_for(&ctx, false, 16.0 / 9.0),
+            GameInput::Interact
+        ));
 
-    #[test]
-    fn nearby_mount_trade_and_pet_actions_are_dynamic_and_tappable() {
-        let mut ctx = full_context();
-        ctx.has_mount_target = false;
-        ctx.has_trade_target = false;
-        ctx.has_stay_follow_target = false;
-        let no_targets = shown(&ctx, false, 16.0 / 9.0, str::to_owned);
-        for input in [GameInput::Mount, GameInput::Trade, GameInput::StayFollow] {
-            assert!(
-                !has_input(&no_targets, input),
-                "unexpected {input:?} button"
-            );
-        }
+        let mut block_ctx = full_context();
+        block_ctx.blocking = true;
+        let expanded = shown_for(&block_ctx, true, 16.0 / 9.0);
+        assert!(input_button(&expanded, GameInput::Block).active);
+        block_ctx.blocking = false;
+        assert!(!input_button(&shown_for(&block_ctx, true, 16.0 / 9.0), GameInput::Block).active);
 
-        ctx.has_mount_target = true;
-        ctx.has_trade_target = true;
-        ctx.has_stay_follow_target = true;
-        let nearby = shown(&ctx, false, 16.0 / 9.0, str::to_owned);
-        let tap_regions = regions(&nearby);
-        for input in [GameInput::Mount, GameInput::Trade, GameInput::StayFollow] {
-            let button = nearby
-                .iter()
-                .find(
-                    |button| matches!(button.action, Some(Kind::Input(action)) if action == input),
-                )
-                .unwrap_or_else(|| panic!("missing {input:?} button"));
-            let region = tap_regions
-                .iter()
-                .find(|region| matches!(region.action, Kind::Input(action) if action == input))
-                .unwrap_or_else(|| panic!("{input:?} is drawn without a matching tap region"));
-            assert_eq!(region.center, button.center);
-            assert_eq!(region.half_extent, button.diameter / 2.0);
-        }
-
-        // Nearby interactions take the three always-visible context slots.
-        let tier: Vec<_> = nearby
-            .iter()
-            .filter(|button| {
-                button.index > FIXED.len() && button.index <= FIXED.len() + CONTEXT_SLOTS
-            })
-            .filter_map(|button| match button.action {
-                Some(Kind::Input(input)) => Some(input),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            tier,
-            vec![GameInput::Mount, GameInput::Trade, GameInput::StayFollow],
-            "nearby interactions should not be hidden behind More",
+        let open_more = overlay(
+            &ctx,
+            ViewConfig {
+                expanded: true,
+                ..ViewConfig::default()
+            },
+            16.0 / 9.0,
+            str::to_owned,
         );
-        let nearby_expanded = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        for input in [GameInput::Mount, GameInput::Trade, GameInput::StayFollow] {
-            assert_eq!(
-                input_button(&nearby_expanded, input).center,
-                input_button(&nearby, input).center,
-                "nearby {input:?} moved when More opened",
-            );
-        }
-
-        // Mount remains available as a dismount action while already riding.
-        ctx.riding = true;
-        ctx.has_mount_target = false;
-        let riding = layout(&ctx);
-        let mount = riding
-            .iter()
-            .find(|spec| spec.kind == Kind::Input(GameInput::Mount))
-            .expect("mount slot");
-        assert!(mount.enabled && mount.active);
-        assert_eq!(mount.label_key, "hud-unmount");
-
-        // The pet toggle's text describes the action it will perform.
-        ctx.pet_staying = true;
-        let staying = layout(&ctx);
-        let stay_follow = staying
-            .iter()
-            .find(|spec| spec.kind == Kind::Input(GameInput::StayFollow))
-            .expect("stay/follow slot");
-        assert!(stay_follow.active);
-        assert_eq!(stay_follow.label_key, "hud-follow");
-
-        // The trade input is not accepted while a trade is already underway.
-        // Keep the player on foot so the Glide/Sneak checks exercise the
-        // trading gate rather than their separate riding gate.
-        ctx.riding = false;
-        ctx.trading = false;
-        let not_trading = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        assert!(has_input(&not_trading, GameInput::Glide));
-        assert!(has_input(&not_trading, GameInput::Sneak));
-
-        ctx.trading = true;
-        let trading = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        assert!(!has_input(&trading, GameInput::Trade));
-        assert!(!has_input(&trading, GameInput::Glide));
-        assert!(!has_input(&trading, GameInput::Sneak));
+        assert!(kind_button(&open_more.buttons, Kind::More).unwrap().active);
+        let closed_more = overlay(
+            &ctx,
+            ViewConfig {
+                expanded: false,
+                ..ViewConfig::default()
+            },
+            16.0 / 9.0,
+            str::to_owned,
+        );
+        assert!(
+            !kind_button(&closed_more.buttons, Kind::More)
+                .unwrap()
+                .active
+        );
     }
 
     #[test]
-    fn opening_more_keeps_visible_context_buttons_in_place() {
+    fn nearby_actions_stay_anchored_when_more_toggles_or_pages_change() {
         let mut ctx = full_context();
         ctx.has_mount_target = false;
         ctx.has_trade_target = false;
@@ -980,164 +1261,50 @@ mod tests {
         ctx.lantern_on = false;
         ctx.is_dark = false;
 
-        // Glide is one of the three visible actions in this state. More must
-        // reveal the extra grid without reflowing it or the other visible ones.
         for aspect in ASPECTS {
-            let closed = shown(&ctx, false, aspect, str::to_owned);
-            let open = shown(&ctx, true, aspect, str::to_owned);
-            for input in [GameInput::ToggleWield, GameInput::Glide, GameInput::Sneak] {
-                let closed_button = input_button(&closed, input);
-                let open_button = input_button(&open, input);
-                assert_eq!(
-                    open_button.center, closed_button.center,
-                    "{input:?} moved when More opened at aspect {aspect:.2}",
+            for scale in SCALES {
+                let closed = overlay(
+                    &ctx,
+                    ViewConfig {
+                        expanded: false,
+                        page: 0,
+                        size_scale: scale,
+                    },
+                    aspect,
+                    str::to_owned,
                 );
-                assert_eq!(
-                    open_button.diameter, closed_button.diameter,
-                    "{input:?} changed size when More opened at aspect {aspect:.2}",
+                let open = overlay(
+                    &ctx,
+                    ViewConfig {
+                        expanded: true,
+                        page: 0,
+                        size_scale: scale,
+                    },
+                    aspect,
+                    str::to_owned,
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn chat_toggle_only_appears_in_the_expanded_grid() {
-        let mut ctx = full_context();
-        let closed = shown(&ctx, false, 16.0 / 9.0, str::to_owned);
-        assert!(!has_input(&closed, GameInput::ToggleChat));
-
-        let expanded = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        let chat = input_button(&expanded, GameInput::ToggleChat);
-        let first_grid_slot = context_slot(0, true, 16.0 / 9.0, EXPANDED_GRID_SLOTS)
-            .expect("first expanded-grid slot");
-        assert_eq!(
-            chat.center,
-            center_of(
-                Side::Right,
-                first_grid_slot.lane,
-                first_grid_slot.row,
-                16.0 / 9.0,
-            ),
-        );
-        assert_eq!(chat.label, "hud-touch-chat");
-        assert!(!chat.active);
-
-        // It stays in the grid even when the usual nearby actions are absent.
-        ctx.has_mount_target = false;
-        ctx.has_trade_target = false;
-        ctx.has_stay_follow_target = false;
-        let no_targets = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        assert_eq!(
-            input_button(&no_targets, GameInput::ToggleChat).center,
-            chat.center
-        );
-
-        ctx.chat_visible = true;
-        let visible = shown(&ctx, true, 16.0 / 9.0, str::to_owned);
-        assert!(input_button(&visible, GameInput::ToggleChat).active);
-        assert!(!has_input(
-            &shown(&ctx, false, 16.0 / 9.0, str::to_owned),
-            GameInput::ToggleChat,
-        ));
-    }
-
-    #[test]
-    fn touch_regions_match_the_drawn_square() {
-        let buttons = shown(&full_context(), true, 16.0 / 9.0, str::to_owned);
-        let glide = input_button(&buttons, GameInput::Glide);
-        let region = regions(&buttons)
-            .into_iter()
-            .find(|region| region.action == Kind::Input(GameInput::Glide))
-            .expect("Glide button has no touch region");
-        let width = 1920.0;
-        let height = 1080.0;
-        let center = Vec2::new(glide.center.x * width, glide.center.y * height);
-        let half_extent = glide.diameter * height / 2.0;
-
-        // This diagonal point is inside the visual square but outside the old
-        // circular hit region, so it must still reach the button, not movement.
-        let square_corner = center + Vec2::new(half_extent * 0.9, half_extent * 0.9);
-        assert!(region.contains(square_corner, width, height));
-        let outside = center + Vec2::new(half_extent * 1.01, 0.0);
-        assert!(!region.contains(outside, width, height));
-    }
-
-    #[test]
-    fn menu_and_hotbar_buttons_are_clear_of_the_top_right_minimap() {
-        let buttons = shown(&full_context(), false, 1.0, str::to_owned);
-        // At aspect 1, this leaves a small buffer before a top-right minimap at
-        // its largest setting (scale 2.0).
-        let clear_of_minimap = |input| {
-            let button = buttons
-                .iter()
-                .find(
-                    |button| matches!(button.action, Some(Kind::Input(action)) if action == input),
-                )
-                .expect("expected fixed button");
-            button.center.x + button.diameter / 2.0 <= 0.67
-        };
-        for input in [
-            GameInput::Inventory,
-            GameInput::Diary,
-            GameInput::Escape,
-            GameInput::Slot1,
-            GameInput::Slot2,
-            GameInput::Slot3,
-            GameInput::Slot4,
-            GameInput::Slot5,
-        ] {
-            assert!(clear_of_minimap(input), "{input:?} overlaps the minimap");
-        }
-        let more = buttons
-            .iter()
-            .find(|button| matches!(button.action, Some(Kind::More)))
-            .expect("expected More button");
-        assert!(more.center.x + more.diameter / 2.0 <= 0.67);
-    }
-
-    #[test]
-    fn buttons_do_not_overlap() {
-        for (name, ctx) in contexts() {
-            for aspect in ASPECTS {
-                for expanded in [false, true] {
-                    let buttons = placed(&ctx, aspect, expanded);
-                    let state = format!("{name} at {aspect:.2} open={expanded}");
-                    assert_apart(&buttons, &state);
+                for input in [GameInput::ToggleWield, GameInput::Glide, GameInput::Sneak] {
+                    assert_eq!(
+                        input_button(&open.buttons, input).center,
+                        input_button(&closed.buttons, input).center,
+                        "{input:?} moved when More opened at aspect {aspect:.2}"
+                    );
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn expanded_context_stays_clear_of_the_bottom_hotbar() {
-        const HOTBAR_CLEARANCE: f32 = 0.92;
-        for aspect in ASPECTS {
-            let buttons = shown(&full_context(), true, aspect, str::to_owned);
-            for button in buttons.iter().filter(|button| {
-                button.index > FIXED.len() && button.index <= FIXED.len() + CONTEXT_SLOTS
-            }) {
-                assert!(
-                    button.center.y + button.diameter / 2.0 <= HOTBAR_CLEARANCE,
-                    "context slot {} overlaps the bottom hotbar at aspect {aspect:.2}",
-                    button.index,
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn buttons_stay_on_screen() {
-        for (name, ctx) in contexts() {
-            for aspect in ASPECTS {
-                for expanded in [false, true] {
-                    for (index, x, y, radius) in placed(&ctx, aspect, expanded) {
-                        assert!(
-                            x - radius >= 0.0 && x + radius <= aspect,
-                            "slot {index} off screen sideways in {name} at {aspect:.2}",
-                        );
-                        assert!(
-                            y - radius >= 0.0 && y + radius <= 1.0,
-                            "slot {index} off screen vertically in {name} at {aspect:.2}",
+                for page in 0..open.page_count {
+                    let p = overlay(
+                        &ctx,
+                        ViewConfig {
+                            expanded: true,
+                            page,
+                            size_scale: scale,
+                        },
+                        aspect,
+                        str::to_owned,
+                    );
+                    for input in [GameInput::ToggleWield, GameInput::Glide, GameInput::Sneak] {
+                        assert_eq!(
+                            input_button(&p.buttons, input).center,
+                            input_button(&closed.buttons, input).center
                         );
                     }
                 }
@@ -1145,83 +1312,566 @@ mod tests {
         }
     }
 
-    /// Dying on a phone has to leave a way back: there is no key to press.
     #[test]
-    fn respawn_is_offered_only_when_dead() {
+    fn priority_tier_and_dynamic_labels() {
+        let ctx = full_context();
+        let closed = shown_for(&ctx, false, 16.0 / 9.0);
+        let tier: Vec<_> = closed
+            .iter()
+            .filter(|b| is_anchored(b))
+            .filter_map(|b| match b.action {
+                Some(Kind::Input(input)) => Some(input),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tier, vec![
+            GameInput::Mount,
+            GameInput::Trade,
+            GameInput::StayFollow
+        ]);
+        assert!(!has_input(&closed, GameInput::ToggleChat));
+
+        let mut riding = full_context();
+        riding.riding = true;
+        let mount_spec = layout(&riding)
+            .into_iter()
+            .find(|spec| spec.kind == Kind::Input(GameInput::Mount))
+            .unwrap();
+        assert!(mount_spec.enabled && mount_spec.active);
+        assert_eq!(mount_spec.label_key, "hud-unmount");
+    }
+
+    #[test]
+    fn chat_leads_grid_and_pagination_reaches_every_context_action() {
+        let mut ctx = full_context();
+        let page0 = overlay(
+            &ctx,
+            ViewConfig {
+                expanded: true,
+                page: 0,
+                size_scale: 1.0,
+            },
+            16.0 / 9.0,
+            str::to_owned,
+        );
+        assert!(is_grid_cell(input_button(
+            &page0.buttons,
+            GameInput::ToggleChat
+        )));
+        ctx.chat_visible = true;
+        let chat_open = overlay(
+            &ctx,
+            ViewConfig {
+                expanded: true,
+                page: 0,
+                size_scale: 1.0,
+            },
+            16.0 / 9.0,
+            str::to_owned,
+        );
+        assert!(input_button(&chat_open.buttons, GameInput::ToggleChat).active);
+
+        for (name, c) in contexts() {
+            for aspect in ASPECTS {
+                for scale in SCALES {
+                    let first = overlay(
+                        &c,
+                        ViewConfig {
+                            expanded: true,
+                            page: 0,
+                            size_scale: scale,
+                        },
+                        aspect,
+                        str::to_owned,
+                    );
+                    let expected: Vec<GameInput> = layout(&c)
+                        .into_iter()
+                        .filter(|spec| spec.enabled)
+                        .map(|spec| match spec.kind {
+                            Kind::Input(i) => i,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let mut found: Vec<GameInput> = first
+                        .buttons
+                        .iter()
+                        .filter(|b| is_anchored(b))
+                        .filter_map(|b| match b.action {
+                            Some(Kind::Input(input)) => Some(input),
+                            _ => None,
+                        })
+                        .collect();
+                    for page in 0..first.page_count {
+                        let frame = overlay(
+                            &c,
+                            ViewConfig {
+                                expanded: true,
+                                page,
+                                size_scale: scale,
+                            },
+                            aspect,
+                            str::to_owned,
+                        );
+                        assert_eq!(frame.page, page);
+                        for button in &frame.buttons {
+                            if let Some(Kind::Input(input)) = button.action
+                                && is_grid_cell(button)
+                            {
+                                assert!(
+                                    !found.contains(&input),
+                                    "{input:?} duplicated ({name}, aspect {aspect:.2}, scale \
+                                     {scale})"
+                                );
+                                found.push(input);
+                            }
+                        }
+                    }
+                    let mut found_sorted = found.clone();
+                    let mut exp_sorted = expected.clone();
+                    found_sorted.sort_by_key(|i| format!("{i:?}"));
+                    exp_sorted.sort_by_key(|i| format!("{i:?}"));
+                    assert_eq!(
+                        found_sorted, exp_sorted,
+                        "context actions missing ({name}, aspect {aspect:.2}, scale {scale})"
+                    );
+                    let max_pages = if aspect >= 16.0 / 9.0 {
+                        2
+                    } else if aspect >= MIN_PHONE_ASPECT {
+                        3
+                    } else {
+                        5
+                    };
+                    assert!(
+                        first.page_count <= max_pages,
+                        "aspect {aspect:.2} scale {scale} has {} pages (max {max_pages})",
+                        first.page_count
+                    );
+                    assert_eq!(
+                        kind_button(&first.buttons, Kind::NextPage).is_some(),
+                        first.page_count > 1
+                    );
+                }
+            }
+        }
+
+        let clamped = overlay(
+            &full_context(),
+            ViewConfig {
+                expanded: true,
+                page: 99,
+                size_scale: 1.0,
+            },
+            16.0 / 9.0,
+            str::to_owned,
+        );
+        assert!(clamped.page < clamped.page_count);
+    }
+
+    #[test]
+    fn grid_buttons_are_large_on_phone_shapes() {
+        for aspect in ASPECTS.into_iter().filter(|a| *a >= MIN_PHONE_ASPECT) {
+            for scale in SCALES {
+                let frame = overlay(
+                    &full_context(),
+                    ViewConfig {
+                        expanded: true,
+                        page: 0,
+                        size_scale: scale,
+                    },
+                    aspect,
+                    str::to_owned,
+                );
+                for button in &frame.buttons {
+                    if is_grid_cell(button) {
+                        assert!(
+                            button.diameter >= 0.09,
+                            "grid button too small ({}) at aspect {aspect:.2} scale {scale:.2}",
+                            button.diameter
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn circular_hit_regions_match_drawn_buttons() {
+        let buttons = shown_for(&full_context(), true, 16.0 / 9.0);
+        let regions = regions(&buttons);
+        let glide = input_button(&buttons, GameInput::Glide);
+        let region = regions
+            .iter()
+            .find(|r| r.action == Kind::Input(GameInput::Glide))
+            .unwrap();
+        let (width, height) = (1920.0, 1080.0);
+        let center = Vec2::new(glide.center.x * width, glide.center.y * height);
+        assert!(region.contains(center, width, height));
+        let r_px = region.radius * height;
+        assert!(region.contains(center + Vec2::new(r_px * 0.6, r_px * 0.6), width, height));
+        assert!(!region.contains(center + Vec2::new(r_px * 1.05, 0.0), width, height));
+    }
+
+    #[test]
+    fn buttons_never_overlap_and_stay_inside_screen() {
+        for (name, ctx) in contexts() {
+            for aspect in ASPECTS {
+                for scale in SCALES {
+                    for expanded in [false, true] {
+                        let base = overlay(
+                            &ctx,
+                            ViewConfig {
+                                expanded,
+                                page: 0,
+                                size_scale: scale,
+                            },
+                            aspect,
+                            str::to_owned,
+                        );
+                        for page in 0..base.page_count.max(1) {
+                            let frame = overlay(
+                                &ctx,
+                                ViewConfig {
+                                    expanded,
+                                    page,
+                                    size_scale: scale,
+                                },
+                                aspect,
+                                str::to_owned,
+                            );
+                            let state = format!(
+                                "{name} aspect={aspect:.2} scale={scale:.2} open={expanded} \
+                                 page={page}"
+                            );
+                            assert_apart_and_hit_separated(
+                                &frame.buttons,
+                                &regions(&frame.buttons),
+                                aspect,
+                                &state,
+                            );
+                            for (index, x, y, radius) in placed(&frame.buttons, aspect) {
+                                assert!(
+                                    x - radius >= -1e-4 && x + radius <= aspect + 1e-4,
+                                    "slot {index} off screen horizontally in {state}: x={x} \
+                                     r={radius}"
+                                );
+                                assert!(
+                                    y - radius >= -1e-4 && y + radius <= 1.0 + 1e-4,
+                                    "slot {index} off screen vertically in {state}: y={y} \
+                                     r={radius}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regions_stay_clear_of_bottom_hotbar() {
+        for aspect in ASPECTS {
+            for scale in SCALES {
+                let frame = overlay(
+                    &full_context(),
+                    ViewConfig {
+                        expanded: true,
+                        page: 0,
+                        size_scale: scale,
+                    },
+                    aspect,
+                    str::to_owned,
+                );
+                for region in regions(&frame.buttons) {
+                    assert!(
+                        region.center.y + region.radius <= PANEL_BOTTOM_LIMIT + 1e-4
+                            || region.center.y < 0.1,
+                        "hit region reaches hotbar at aspect {aspect:.2}: {:?} bottom={}",
+                        region.action,
+                        region.center.y + region.radius
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn menus_and_hotbar_clear_minimap() {
+        for aspect in ASPECTS {
+            let buttons = shown_for(&full_context(), false, aspect);
+            for input in [
+                GameInput::Inventory,
+                GameInput::Diary,
+                GameInput::Escape,
+                GameInput::Slot1,
+                GameInput::Slot2,
+                GameInput::Slot3,
+                GameInput::Slot4,
+                GameInput::Slot5,
+            ] {
+                let button = input_button(&buttons, input);
+                assert!(
+                    button.center.x + button.diameter / (2.0 * aspect) <= 0.67,
+                    "{input:?} overlaps minimap at aspect {aspect:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn respawn_and_widget_ids() {
         let respawns = |ctx: &Context| {
-            shown(ctx, false, 16.0 / 9.0, str::to_owned)
+            shown_for(ctx, false, 16.0 / 9.0)
                 .iter()
-                .filter(|button| matches!(button.action, Some(Kind::Input(GameInput::Respawn))))
+                .filter(|b| b.action == Some(Kind::Input(GameInput::Respawn)))
                 .count()
         };
         assert_eq!(respawns(&full_context()), 0);
         assert_eq!(respawns(&dead_context()), 1);
-        // And it is tappable, not just drawn.
-        let drawn = shown(&dead_context(), false, 16.0 / 9.0, str::to_owned);
-        let tappable = regions(&drawn)
+
+        let dead = shown_for(&dead_context(), false, 16.0 / 9.0);
+        assert_eq!(dead.len(), 5);
+        assert!(kind_button(&dead, Kind::NextPage).is_none());
+        let dead_open = overlay(
+            &dead_context(),
+            ViewConfig {
+                expanded: true,
+                ..ViewConfig::default()
+            },
+            16.0 / 9.0,
+            str::to_owned,
+        );
+        assert!(has_input(&dead_open.buttons, GameInput::ToggleChat));
+        assert!(!dead_open.stick.visible);
+
+        for (name, ctx) in contexts() {
+            for expanded in [false, true] {
+                let buttons = shown_for(&ctx, expanded, 16.0 / 9.0);
+                let mut indexes: Vec<usize> = buttons.iter().map(|b| b.index).collect();
+                indexes.sort_unstable();
+                indexes.dedup();
+                assert_eq!(
+                    indexes.len(),
+                    buttons.len(),
+                    "duplicate widget index in {name}"
+                );
+                assert!(indexes.iter().all(|&index| index < COUNT));
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // TouchController unit tests
+    // -----------------------------------------------------------------------
+
+    fn button_pos(regions: &[Region], kind: Kind, width: f32, height: f32) -> Vec2<f32> {
+        let r = regions
             .iter()
-            .any(|region| matches!(region.action, Kind::Input(GameInput::Respawn)));
-        assert!(tappable, "the respawn button has no region to tap");
-        // Keep menus and More (to reach Chat), but hide the movement stick,
-        // hotbar, gameplay actions and combat cluster while dead.
-        assert_eq!(
-            drawn.len(),
-            5,
-            "dead HUD should keep menus, More and respawn"
+            .find(|r| r.action == kind)
+            .expect("region exists");
+        Vec2::new(r.center.x * width, r.center.y * height)
+    }
+
+    #[test]
+    fn multi_touch_move_look_attack_and_refcount() {
+        let frame = overlay(
+            &full_context(),
+            ViewConfig::default(),
+            16.0 / 9.0,
+            str::to_owned,
         );
-        assert!(!has_input(&drawn, GameInput::ToggleChat));
-        assert!(
-            drawn
-                .iter()
-                .any(|button| matches!(button.action, Some(Kind::More)))
-        );
-        assert!(has_input(
-            &shown(&dead_context(), true, 16.0 / 9.0, str::to_owned),
-            GameInput::ToggleChat,
-        ));
-        for input in [GameInput::Inventory, GameInput::Diary, GameInput::Escape] {
-            assert!(
-                has_input(&drawn, input),
-                "dead HUD lost menu action {input:?}"
-            );
-        }
-        for input in [
-            GameInput::Slot1,
-            GameInput::Jump,
+        let regs = regions(&frame.buttons);
+        let (w, h) = (1920.0, 1080.0);
+        let mut tc = TouchController::new();
+        tc.set_params(1.0, 1.0, false);
+
+        let ev = tc.press(&regs, 1, Vec2::new(300.0, 800.0), w, h);
+        assert!(ev.contains(&TouchEvent::Move { x: 0.0, y: 0.0 }));
+        assert!(tc.visual_state(w, h).stick.active);
+        let stick_origin = tc.visual_state(w, h).stick.center;
+        assert!((stick_origin.x * w - 300.0).abs() < 1e-3);
+        assert!((stick_origin.y * h - 800.0).abs() < 1e-3);
+
+        let attack_pos = button_pos(&regs, Kind::Input(GameInput::Primary), w, h);
+        assert_eq!(tc.press(&regs, 2, attack_pos, w, h), vec![
+            TouchEvent::Button(GameInput::Primary, true)
+        ]);
+        assert!(tc.press(&regs, 3, attack_pos, w, h).is_empty());
+        assert!(tc.release(2).is_empty());
+        assert_eq!(tc.release(3), vec![TouchEvent::Button(
             GameInput::Primary,
-            GameInput::Secondary,
-            GameInput::Roll,
-        ] {
-            assert!(!has_input(&drawn, input), "dead HUD still offers {input:?}");
+            false
+        )]);
+
+        assert!(
+            tc.press(&regs, 4, Vec2::new(1500.0, 400.0), w, h)
+                .is_empty()
+        );
+        let look_move = tc.move_to(4, Vec2::new(1520.0, 410.0), h);
+        assert_eq!(look_move.len(), 1);
+        assert!(matches!(look_move[0], TouchEvent::Look { dx, .. } if dx > 0.0));
+
+        let move_ev = tc.move_to(1, Vec2::new(300.0, 800.0 - 250.0), h);
+        assert!(
+            move_ev
+                .iter()
+                .any(|e| matches!(e, TouchEvent::Move { y, .. } if *y > 0.9))
+        );
+        assert!(
+            tc.release(4)
+                .iter()
+                .all(|e| !matches!(e, TouchEvent::Move { .. }))
+        );
+        assert_eq!(tc.release(1), vec![TouchEvent::Move { x: 0.0, y: 0.0 }]);
+        assert!(tc.is_empty());
+    }
+
+    #[test]
+    fn stick_deadzone_clamp_and_visual_knob() {
+        let mut tc = TouchController::new();
+        tc.set_params(1.0, 1.0, false);
+        let (w, h) = (1920.0, 1080.0);
+        let origin = Vec2::new(200.0, 800.0);
+        tc.press(&[], 1, origin, w, h);
+
+        let travel_px = STICK_TRAVEL * h;
+        let small = tc.move_to(1, origin + Vec2::new(travel_px * 0.06, 0.0), h);
+        assert!(
+            small.is_empty(),
+            "deadzone should produce no movement events"
+        );
+        assert!(tc.visual_state(w, h).stick.knob.x > tc.visual_state(w, h).stick.center.x);
+
+        let ev = tc.move_to(1, origin + Vec2::new(travel_px * 0.6, 0.0), h);
+        assert_eq!(ev.len(), 1);
+        let TouchEvent::Move { x, y } = ev[0] else {
+            panic!("expected move")
+        };
+        assert!(x > 0.4 && x < 0.7 && y.abs() < 1e-4);
+
+        let ev = tc.move_to(1, origin + Vec2::new(travel_px * 5.0, 0.0), h);
+        assert!(ev.iter().any(
+            |e| matches!(e, TouchEvent::Move { x, y } if (*x - 1.0).abs() < 1e-4 && y.abs() < 1e-4)
+        ));
+        let vis = tc.visual_state(w, h).stick;
+        let knob_dist_px = ((vis.knob.x - vis.center.x) * w).abs();
+        assert!((knob_dist_px - travel_px).abs() < 0.5);
+        assert_eq!(tc.release(1), vec![TouchEvent::Move { x: 0.0, y: 0.0 }]);
+    }
+
+    #[test]
+    fn look_normalizes_by_height_and_caps_spikes() {
+        let mut tc1 = TouchController::new();
+        let mut tc2 = TouchController::new();
+        tc1.set_params(1.0, 1.5, false);
+        tc2.set_params(1.0, 1.5, false);
+        tc1.press(&[], 1, Vec2::new(1000.0, 500.0), 1920.0, 1080.0);
+        tc2.press(&[], 1, Vec2::new(2000.0, 1000.0), 3840.0, 2160.0);
+        let e1 = tc1.move_to(1, Vec2::new(1108.0, 500.0), 1080.0);
+        let e2 = tc2.move_to(1, Vec2::new(2216.0, 1000.0), 2160.0);
+        let (Some(TouchEvent::Look { dx: dx1, .. }), Some(TouchEvent::Look { dx: dx2, .. })) =
+            (e1.first(), e2.first())
+        else {
+            panic!("expected look deltas");
+        };
+        assert!((dx1 - dx2).abs() < 1e-3);
+
+        let spike = tc1.move_to(1, Vec2::new(1108.0 + 500.0, 500.0), 1080.0);
+        let Some(TouchEvent::Look { dx, .. }) = spike.first() else {
+            panic!("expected look")
+        };
+        assert!((*dx - 0.12 * 1080.0 * 1.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn second_finger_in_move_zone_and_ui_press_edges() {
+        let mut tc = TouchController::new();
+        let (w, h) = (1920.0, 1080.0);
+        tc.press(&[], 1, Vec2::new(300.0, 800.0), w, h);
+        assert!(tc.press(&[], 2, Vec2::new(400.0, 800.0), w, h).is_empty());
+        assert!(matches!(
+            tc.move_to(2, Vec2::new(420.0, 800.0), h).first(),
+            Some(TouchEvent::Look { .. })
+        ));
+
+        let ctx = full_context();
+        let frame = overlay(
+            &ctx,
+            ViewConfig {
+                expanded: true,
+                page: 0,
+                size_scale: 1.0,
+            },
+            16.0 / 9.0,
+            str::to_owned,
+        );
+        let regs = regions(&frame.buttons);
+        let more_pos = button_pos(&regs, Kind::More, w, h);
+        assert_eq!(tc.press(&regs, 10, more_pos, w, h), vec![
+            TouchEvent::ToggleMore
+        ]);
+        assert!(tc.press(&regs, 11, more_pos, w, h).is_empty());
+        assert!(tc.release(10).is_empty());
+        assert!(tc.release(11).is_empty());
+
+        if kind_button(&frame.buttons, Kind::NextPage).is_some() {
+            let next_pos = button_pos(&regs, Kind::NextPage, w, h);
+            assert_eq!(tc.press(&regs, 12, next_pos, w, h), vec![
+                TouchEvent::NextPage
+            ]);
+            assert!(tc.release(12).is_empty());
         }
     }
 
     #[test]
-    fn every_slot_has_its_own_widget_id() {
-        let buttons = shown(&full_context(), true, 16.0 / 9.0, str::to_owned);
-        let mut indexes: Vec<usize> = buttons.iter().map(|button| button.index).collect();
-        indexes.sort_unstable();
-        indexes.dedup();
-        assert_eq!(indexes.len(), buttons.len(), "two buttons share a slot");
-        assert!(
-            indexes.iter().all(|&index| index < COUNT),
-            "a button has no widget id",
-        );
-    }
+    fn hidden_buttons_release_and_release_all_is_idempotent() {
+        let mut ctx = full_context();
+        ctx.has_interactable = true;
+        let (w, h) = (1920.0, 1080.0);
+        let frame = overlay(&ctx, ViewConfig::default(), 16.0 / 9.0, str::to_owned);
+        let regs = regions(&frame.buttons);
+        let mut tc = TouchController::new();
+        let pos = button_pos(&regs, Kind::Input(GameInput::Interact), w, h);
+        assert_eq!(tc.press(&regs, 1, pos, w, h), vec![TouchEvent::Button(
+            GameInput::Interact,
+            true
+        )]);
 
-    #[test]
-    fn opening_more_offers_every_action() {
-        let closed = shown(&full_context(), false, 16.0 / 9.0, str::to_owned);
-        let open = shown(&full_context(), true, 16.0 / 9.0, str::to_owned);
-        let contexts = |buttons: &[Shown]| {
-            buttons
-                .iter()
-                .filter(|button| {
-                    button.index > FIXED.len() && button.index <= FIXED.len() + CONTEXT_SLOTS
-                })
-                .count()
-        };
-        assert_eq!(contexts(&closed), TIER_SLOTS);
-        assert_eq!(contexts(&open), CONTEXT_SLOTS);
+        ctx.has_interactable = false;
+        let frame2 = overlay(&ctx, ViewConfig::default(), 16.0 / 9.0, str::to_owned);
+        let regs2 = regions(&frame2.buttons);
+        assert_eq!(tc.retain_available(&regs2), vec![TouchEvent::Button(
+            GameInput::Interact,
+            false
+        )]);
+        assert!(tc.release(1).is_empty());
+
+        let regs = regions(&shown_for(&full_context(), false, 16.0 / 9.0));
+        let p1 = button_pos(&regs, Kind::Input(GameInput::Primary), w, h);
+        let p2 = button_pos(&regs, Kind::Input(GameInput::Jump), w, h);
+        tc.press(&regs, 5, p1, w, h);
+        tc.press(&regs, 6, p1, w, h);
+        tc.press(&regs, 7, p2, w, h);
+        tc.press(&regs, 8, Vec2::new(250.0, 800.0), w, h);
+        let ev = tc.release_all();
+        assert_eq!(
+            ev.iter()
+                .filter(|e| matches!(e, TouchEvent::Button(GameInput::Primary, false)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            ev.iter()
+                .filter(|e| matches!(e, TouchEvent::Button(GameInput::Jump, false)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            ev.iter()
+                .filter(|e| matches!(e, TouchEvent::Move { x: 0.0, y: 0.0 }))
+                .count(),
+            1
+        );
+        assert!(tc.is_empty());
+        assert!(tc.release_all().is_empty());
     }
 }

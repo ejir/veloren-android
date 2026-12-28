@@ -1407,6 +1407,12 @@ pub struct Hud {
     /// Whether the phone's secondary touch buttons are shown ("More").
     #[cfg(target_os = "android")]
     touch_more_expanded: bool,
+    #[cfg(target_os = "android")]
+    touch_page: usize,
+    #[cfg(target_os = "android")]
+    touch_page_count: usize,
+    #[cfg(target_os = "android")]
+    touch_visuals: touch_buttons::TouchVisualState,
 }
 
 impl Hud {
@@ -1525,6 +1531,12 @@ impl Hud {
             touch_regions: Vec::new(),
             #[cfg(target_os = "android")]
             touch_more_expanded: false,
+            #[cfg(target_os = "android")]
+            touch_page: 0,
+            #[cfg(target_os = "android")]
+            touch_page_count: 1,
+            #[cfg(target_os = "android")]
+            touch_visuals: touch_buttons::TouchVisualState::default(),
         }
     }
 
@@ -1557,7 +1569,22 @@ impl Hud {
 
     /// Shows or hides the secondary touch buttons ("More").
     #[cfg(target_os = "android")]
-    pub fn toggle_touch_more(&mut self) { self.touch_more_expanded = !self.touch_more_expanded; }
+    pub fn toggle_touch_more(&mut self) {
+        self.touch_more_expanded = !self.touch_more_expanded;
+        self.touch_page = 0;
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn next_touch_page(&mut self) {
+        if self.touch_page_count > 1 {
+            self.touch_page = (self.touch_page + 1) % self.touch_page_count;
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn set_touch_visuals(&mut self, visuals: touch_buttons::TouchVisualState) {
+        self.touch_visuals = visuals;
+    }
 
     #[expect(clippy::single_match)] // TODO: Pending review in #587
     fn update_layout(
@@ -1686,6 +1713,8 @@ impl Hud {
                         pet_staying: pet_staying.unwrap_or(false),
                         trading: client.is_trading(),
                         wielding: client.is_wielding() == Some(true),
+                        blocking: char_state
+                            .is_some_and(|cs| matches!(cs, comp::CharacterState::BasicBlock(_))),
                         gliding: client.is_gliding(),
                         has_glider: inventory.is_some_and(|inv| {
                             inv.equipped(comp::slot::EquipSlot::Glider).is_some()
@@ -1709,42 +1738,122 @@ impl Hud {
                         dead: healths.get(me).is_some_and(|h| h.is_dead),
                     };
                     let aspect = (ui_widgets.win_w / ui_widgets.win_h.max(1.0)) as f32;
-                    let shown =
-                        touch_buttons::shown(&ctx, self.touch_more_expanded, aspect, |key| {
-                            i18n.get_msg(key).into_owned()
-                        });
-                    self.touch_regions = touch_buttons::regions(&shown);
+                    let touch_settings = global_state.settings.gameplay.touch;
+                    let view = touch_buttons::ViewConfig {
+                        expanded: self.touch_more_expanded,
+                        page: self.touch_page,
+                        size_scale: touch_settings.size_scale,
+                    };
+                    let frame = touch_buttons::overlay(&ctx, view, aspect, |key| {
+                        i18n.get_msg(key).into_owned()
+                    });
+                    self.touch_page = frame.page;
+                    self.touch_page_count = frame.page_count;
+                    self.touch_regions = touch_buttons::regions(&frame.buttons);
 
-                    if self.ids.android_touch_controls.len() < touch_buttons::COUNT * 2 {
+                    if self.ids.android_touch_controls.len() < touch_buttons::COUNT * 4 {
                         self.ids.android_touch_controls.resize(
-                            touch_buttons::COUNT * 2,
+                            touch_buttons::COUNT * 4,
                             &mut ui_widgets.widget_id_generator(),
                         );
                     }
-                    // Label widgets follow the backdrop widgets.
-                    let label_offset = touch_buttons::COUNT;
-                    for button in &shown {
+
+                    let opacity: f32 = touch_settings.opacity.clamp(0.25, 0.90);
+                    let ring_offset = touch_buttons::COUNT;
+                    let label_offset = touch_buttons::COUNT * 2;
+
+                    // Movement stick base ring and thumb knob follow the live finger.
+                    let stick = if self.touch_visuals.stick.active {
+                        self.touch_visuals.stick
+                    } else {
+                        frame.stick
+                    };
+                    if stick.visible {
+                        let base_x = (stick.center.x as f64 - 0.5) * ui_widgets.win_w;
+                        let base_y = (0.5 - stick.center.y as f64) * ui_widgets.win_h;
+                        let knob_x = (stick.knob.x as f64 - 0.5) * ui_widgets.win_w;
+                        let knob_y = (0.5 - stick.knob.y as f64) * ui_widgets.win_h;
+                        let base_r = ui_widgets.win_h * stick.diameter as f64 * 0.5;
+                        let knob_r = ui_widgets.win_h * stick.knob_diameter as f64 * 0.5;
+                        let base_border = (base_r * 0.07).max(2.0);
+                        let base_alpha = if stick.active {
+                            opacity * 1.15
+                        } else {
+                            opacity
+                        };
+
+                        widget::Circle::fill(base_r)
+                            .rgba(0.70, 0.78, 0.86, (base_alpha * 0.55).min(1.0))
+                            .x_y(base_x, base_y)
+                            .set(
+                                self.ids.android_touch_controls[3 * touch_buttons::COUNT],
+                                ui_widgets,
+                            );
+                        widget::Circle::fill((base_r - base_border).max(1.0))
+                            .rgba(0.05, 0.08, 0.11, base_alpha * 0.65)
+                            .x_y(base_x, base_y)
+                            .set(
+                                self.ids.android_touch_controls[3 * touch_buttons::COUNT + 1],
+                                ui_widgets,
+                            );
+                        widget::Circle::fill(knob_r)
+                            .rgba(0.80, 0.86, 0.92, (opacity * 1.2).min(1.0))
+                            .x_y(knob_x, knob_y)
+                            .set(
+                                self.ids.android_touch_controls[3 * touch_buttons::COUNT + 2],
+                                ui_widgets,
+                            );
+                        widget::Circle::fill((knob_r * 0.72).max(1.0))
+                            .rgba(0.22, 0.30, 0.38, (opacity * 1.3).min(1.0))
+                            .x_y(knob_x, knob_y)
+                            .set(
+                                self.ids.android_touch_controls[3 * touch_buttons::COUNT + 3],
+                                ui_widgets,
+                            );
+                    }
+
+                    for button in &frame.buttons {
+                        // The movement stick ring above is drawn separately from
+                        // live finger tracking (not the idle frame position).
+                        let Some(kind) = button.action else { continue };
                         let center = Vec2::new(
                             (button.center.x as f64 - 0.5) * ui_widgets.win_w,
                             (0.5 - button.center.y as f64) * ui_widgets.win_h,
                         );
                         let size = ui_widgets.win_h * button.diameter as f64;
-                        let backdrop = if button.active {
-                            (0.20, 0.45, 0.25, 0.55)
+                        let radius = size * 0.5;
+                        let border = (radius * 0.07).max(1.5);
+                        let is_pressed = self.touch_visuals.pressed.contains(&kind);
+                        let (outer, inner) = if is_pressed {
+                            ((0.95, 0.80, 0.28, opacity), (0.45, 0.34, 0.12, opacity))
+                        } else if button.active {
+                            ((0.30, 0.82, 0.42, opacity), (0.10, 0.33, 0.18, opacity))
                         } else {
-                            (0.04, 0.07, 0.09, 0.38)
+                            (
+                                (0.70, 0.78, 0.86, opacity * 0.55),
+                                (0.05, 0.08, 0.11, opacity * 0.80),
+                            )
                         };
-                        Rectangle::fill([size, size])
-                            .rgba(backdrop.0, backdrop.1, backdrop.2, backdrop.3)
+
+                        widget::Circle::fill(radius)
+                            .rgba(outer.0, outer.1, outer.2, outer.3)
                             .x_y(center.x, center.y)
                             .set(self.ids.android_touch_controls[button.index], ui_widgets);
-                        // The label follows the size of its button, so the small
-                        // menu buttons do not carry the text of the big ones.
-                        let font_size = (size * 0.16).clamp(12.0, 22.0) as u32;
+                        widget::Circle::fill((radius - border).max(1.0))
+                            .rgba(inner.0, inner.1, inner.2, inner.3)
+                            .x_y(center.x, center.y)
+                            .set(
+                                self.ids.android_touch_controls[button.index + ring_offset],
+                                ui_widgets,
+                            );
+
+                        let chars = button.label.chars().count().max(1) as f64;
+                        let font_size =
+                            (size * 0.20).min(size * 0.86 / chars).clamp(8.0, 22.0) as u32;
                         Text::new(&button.label)
                             .font_id(self.fonts.cyri.conrod_id)
                             .font_size(self.fonts.cyri.scale(font_size))
-                            .color(Color::Rgba(1.0, 1.0, 1.0, 0.8))
+                            .color(Color::Rgba(1.0, 1.0, 1.0, (opacity + 0.30).min(1.0)))
                             .x_y(center.x, center.y)
                             .set(
                                 self.ids.android_touch_controls[button.index + label_offset],
