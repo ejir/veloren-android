@@ -78,14 +78,13 @@ pub struct Spec {
 }
 
 /// Number of context action specs; the array in [`ACTIONS`] must match.
-pub const CONTEXT_SLOTS: usize = 16;
+pub const CONTEXT_SLOTS: usize = 15;
 
 const ACTIONS: [(GameInput, &str); CONTEXT_SLOTS] = [
     (GameInput::Mount, "hud-mount"),
     (GameInput::Trade, "hud-trade"),
     (GameInput::StayFollow, "hud-stay"),
     (GameInput::ToggleChat, "hud-touch-chat"),
-    (GameInput::ToggleWield, "hud-touch-draw"),
     (GameInput::Block, "hud-touch-block"),
     (GameInput::ToggleLantern, "hud-touch-lantern"),
     (GameInput::Glide, "hud-touch-glide"),
@@ -168,13 +167,16 @@ const STICK_KNOB_D: f32 = 0.11;
 const D_ATTACK: f32 = 0.19;
 const D_SMALL: f32 = 0.13;
 const D_GRID: f32 = 0.118;
-const D_SLOT: f32 = 0.09;
+const D_SLOT: f32 = 0.088;
 const D_MENU: f32 = 0.09;
 
 /// Rows, as fractions of the screen height measured from the top.
-const ROW_MENU: f32 = 0.06;
-const ROW_SLOT: f32 = 0.18;
+const ROW_MENU: f32 = 0.095;
 const ROW_LOW: f32 = 0.80;
+/// Fixed sheathe/draw slot near the attack button.
+const ROW_WIELD: f32 = 0.83;
+/// Bottom thumb band for the 1-5 hotbar shortcut row.
+const ROW_HOTBAR: f32 = 0.865;
 
 /// Right-hand lanes, ordered from right edge inwards (screen-height units):
 /// combat edge -> inner combat -> anchored context tier -> More / page
@@ -183,9 +185,9 @@ const LANE_EDGE: f32 = 0.13;
 const LANE_INNER: f32 = 0.29;
 const LANE_CONTEXT: f32 = 0.46;
 const LANE_MORE: f32 = 0.62;
+const LANE_WIELD: f32 = 0.345;
 
-const SLOT_LANES: [f32; 5] = [0.15, 0.27, 0.39, 0.51, 0.63];
-const MENU_LANES: [f32; 3] = [0.16, 0.285, 0.41];
+const MENU_LANES: [f32; 3] = [0.18, 0.32, 0.46];
 
 /// Idle movement stick position and size. While touched, the base follows the
 /// finger's landing point and the knob tracks the finger offset.
@@ -195,6 +197,12 @@ const STICK_Y: f32 = 0.73;
 const STICK_TRAVEL: f32 = 0.105;
 /// Stick deadzone as a fraction of maximum travel.
 const STICK_DEADZONE: f32 = 0.12;
+/// Outer-ring sprint: fraction of maximum stick travel needed to start the
+/// sprint hold timer, hold duration in seconds, and lower hysteresis fraction
+/// below which sprint releases.
+const SPRINT_ENTER_FRAC: f32 = 0.85;
+const SPRINT_EXIT_FRAC: f32 = 0.72;
+const SPRINT_HOLD_SECS: f32 = 0.25;
 /// Analog movement axis change threshold to avoid flooding events on jitter.
 const STICK_AXIS_EPSILON: f32 = 0.004;
 /// Left virtual-stick activation region (when the stick is not already owned).
@@ -208,14 +216,26 @@ const PANEL_TOP: f32 = 0.32;
 #[cfg(test)]
 const PANEL_BOTTOM_LIMIT: f32 = 0.92;
 const HIT_FORGIVENESS: f32 = 1.04;
+/// Minimum visual clearance between separate buttons, in screen-height units.
+const BUTTON_GAP: f32 = 0.015;
 
 /// Supported touch size scale bounds (also enforced on settings).
 pub const SIZE_SCALE_MIN: f32 = 0.85;
 pub const SIZE_SCALE_MAX: f32 = 1.15;
 
 /// Number of anchored context slots offered while More is closed.
-const TIER_SLOTS: usize = 3;
-const TIER_ROWS: [f32; TIER_SLOTS] = [ROW_LOW, 0.585, 0.395];
+const TIER_SLOTS: usize = 4;
+const TIER_ROWS: [f32; TIER_SLOTS] = [0.65, 0.48, 0.31, 0.14];
+// Fixed action-to-slot binding for the visible context column. Slots are never
+// compacted: when an action's context is inactive its slot simply stays empty,
+// so drawing a weapon or appearing next to an interactable never shifts the
+// other context buttons.
+const ANCHOR_TIER_INPUTS: [GameInput; TIER_SLOTS] = [
+    GameInput::ToggleLantern,
+    GameInput::Block,
+    GameInput::Glide,
+    GameInput::Sneak,
+];
 
 const DEATH_SLOTS: usize = 1;
 const ROW_RESPAWN: f32 = 0.56;
@@ -231,6 +251,7 @@ enum Label {
         closed: &'static str,
         open: &'static str,
     },
+    Wield,
 }
 
 #[derive(Clone, Copy)]
@@ -249,7 +270,7 @@ struct Fixed {
     diameter: f32,
 }
 
-const FIXED: [Fixed; 14] = [
+const FIXED: [Fixed; 15] = [
     Fixed {
         action: Kind::Input(GameInput::Inventory),
         label: Label::Key("hud-touch-inventory"),
@@ -274,44 +295,45 @@ const FIXED: [Fixed; 14] = [
         row: ROW_MENU,
         diameter: D_MENU,
     },
+    // Hotbar 1-5 positions come from hotbar_slot_centers() per aspect/scale.
     Fixed {
         action: Kind::Input(GameInput::Slot1),
         label: Label::Symbol("1"),
         side: Side::Left,
-        lane: SLOT_LANES[0],
-        row: ROW_SLOT,
+        lane: 0.0,
+        row: ROW_HOTBAR,
         diameter: D_SLOT,
     },
     Fixed {
         action: Kind::Input(GameInput::Slot2),
         label: Label::Symbol("2"),
         side: Side::Left,
-        lane: SLOT_LANES[1],
-        row: ROW_SLOT,
+        lane: 0.0,
+        row: ROW_HOTBAR,
         diameter: D_SLOT,
     },
     Fixed {
         action: Kind::Input(GameInput::Slot3),
         label: Label::Symbol("3"),
         side: Side::Left,
-        lane: SLOT_LANES[2],
-        row: ROW_SLOT,
+        lane: 0.0,
+        row: ROW_HOTBAR,
         diameter: D_SLOT,
     },
     Fixed {
         action: Kind::Input(GameInput::Slot4),
         label: Label::Symbol("4"),
         side: Side::Left,
-        lane: SLOT_LANES[3],
-        row: ROW_SLOT,
+        lane: 0.0,
+        row: ROW_HOTBAR,
         diameter: D_SLOT,
     },
     Fixed {
         action: Kind::Input(GameInput::Slot5),
         label: Label::Symbol("5"),
         side: Side::Left,
-        lane: SLOT_LANES[4],
-        row: ROW_SLOT,
+        lane: 0.0,
+        row: ROW_HOTBAR,
         diameter: D_SLOT,
     },
     // More sits immediately left of the context column it expands, right next
@@ -367,6 +389,16 @@ const FIXED: [Fixed; 14] = [
         row: ROW_LOW,
         diameter: D_ATTACK,
     },
+    // Sheathe/draw has a dedicated slot next to Attack: weapon state changes
+    // its label/highlight only, never its position or any other fixed button.
+    Fixed {
+        action: Kind::Input(GameInput::ToggleWield),
+        label: Label::Wield,
+        side: Side::Right,
+        lane: LANE_WIELD,
+        row: ROW_WIELD,
+        diameter: D_SMALL,
+    },
 ];
 
 const FIRST_GRID_INDEX: usize = 1 + FIXED.len() + CONTEXT_SLOTS;
@@ -416,6 +448,7 @@ pub struct StickVisual {
     pub diameter: f32,
     pub knob_diameter: f32,
     pub active: bool,
+    pub sprint: bool,
     pub visible: bool,
 }
 
@@ -497,7 +530,9 @@ fn grid(aspect: f32, size_scale: f32) -> Grid {
     };
 
     let block_w = width_for(columns, diameter);
-    let start_x = left_limit + ((free - block_w) / 2.0).max(0.0) + diameter / 2.0;
+    // Right-align the grid block against the left edge of the More lane so the
+    // expanded buttons hug the right thumb instead of floating near centre.
+    let start_x = (right_limit - block_w).max(left_limit) + diameter / 2.0;
     Grid {
         start_x,
         columns,
@@ -520,6 +555,62 @@ impl Grid {
     }
 }
 
+/// Positions for the five `1`-`5` hotbar shortcuts: a bottom row in the thumb
+/// band between the stick and More on normal phone aspects, or a compact
+/// two-row fallback in the clear left area on very narrow aspects.
+fn hotbar_slot_centers(aspect: f32, size_scale: f32) -> [Vec2<f32>; 5] {
+    let aspect = aspect.max(0.1);
+    let scale = size_scale.clamp(SIZE_SCALE_MIN, SIZE_SCALE_MAX);
+    let d = D_SLOT * scale;
+    let r = d * 0.5;
+    let need_dist = |other_r: f32| {
+        let sum = r + other_r;
+        (sum + BUTTON_GAP).max(sum * HIT_FORGIVENESS) + 0.0015
+    };
+    let clear_dx = |obstacle_y: f32, other_r: f32| {
+        let need = need_dist(other_r);
+        let dy = (ROW_HOTBAR - obstacle_y).abs();
+        if dy >= need {
+            0.0
+        } else {
+            (need * need - dy * dy).sqrt()
+        }
+    };
+
+    let stick_dx = clear_dx(STICK_Y, (D_STICK * scale) / 2.0);
+    let left_limit = STICK_X * aspect + stick_dx;
+
+    let mut right_limit = f32::INFINITY;
+    for (lane, row, d_ref) in [
+        (LANE_MORE, ROW_LOW, D_MENU),
+        (LANE_WIELD, ROW_WIELD, D_SMALL),
+        (LANE_EDGE, ROW_LOW, D_ATTACK),
+    ] {
+        let ox = aspect - lane;
+        let need = need_dist((d_ref * scale) / 2.0);
+        let dy = (ROW_HOTBAR - row).abs();
+        if dy < need {
+            let dx = (need * need - dy * dy).sqrt();
+            right_limit = right_limit.min(ox - dx);
+        }
+    }
+
+    let min_pitch = (d + BUTTON_GAP).max(d * HIT_FORGIVENESS + 0.002) + 0.003;
+    let span = right_limit - left_limit;
+    if right_limit.is_finite() && span >= 4.0 * min_pitch - 1e-4 {
+        let pitch = (span / 4.0).min(d + 0.045).max(min_pitch);
+        let mid = (left_limit + right_limit) * 0.5;
+        std::array::from_fn(|i| Vec2::new((mid + (i as f32 - 2.0) * pitch) / aspect, ROW_HOTBAR))
+    } else {
+        std::array::from_fn(|i| {
+            let col = i % 3;
+            let row = if i < 3 { 0.24 } else { 0.37 };
+            let x_h = 0.075 + col as f32 * (d + 0.025);
+            Vec2::new(x_h / aspect, row)
+        })
+    }
+}
+
 fn idle_stick(size_scale: f32) -> StickVisual {
     let center = Vec2::new(STICK_X, STICK_Y);
     StickVisual {
@@ -528,6 +619,7 @@ fn idle_stick(size_scale: f32) -> StickVisual {
         diameter: D_STICK * size_scale,
         knob_diameter: STICK_KNOB_D * size_scale,
         active: false,
+        sprint: false,
         visible: true,
     }
 }
@@ -544,25 +636,15 @@ pub fn overlay(
     let specs = layout(ctx);
     let enabled_specs: Vec<Spec> = specs.into_iter().filter(|spec| spec.enabled).collect();
 
-    // The first TIER_SLOTS enabled non-chat context actions stay anchored both
-    // while closed and while More is open, regardless of page.
-    let tier_inputs: Vec<GameInput> = enabled_specs
-        .iter()
-        .filter(|spec| spec.kind != Kind::Input(GameInput::ToggleChat))
-        .filter_map(|spec| match spec.kind {
-            Kind::Input(input) => Some(input),
-            _ => None,
-        })
-        .take(TIER_SLOTS)
-        .collect();
-
-    // Grid items follow stable spec.slot order: remaining non-tier context
-    // actions, including Chat.
+    // Every visible context action lives at its own fixed tier slot in
+    // ANCHOR_TIER_INPUTS, both closed and expanded, on every page and across
+    // wield/interact/riding state changes. Non-anchored context actions (chat,
+    // emotes, mount, trade, zoom...) live in the More grid, sorted by spec.slot.
     let mut grid_specs: Vec<Spec> = enabled_specs
         .iter()
         .copied()
         .filter(|spec| match spec.kind {
-            Kind::Input(input) => !tier_inputs.contains(&input),
+            Kind::Input(input) => !ANCHOR_TIER_INPUTS.contains(&input),
             _ => false,
         })
         .collect();
@@ -571,6 +653,10 @@ pub fn overlay(
     let page_count = grid_specs.len().div_ceil(grid.capacity).max(1);
     let page = view.page.min(page_count - 1);
 
+    let hotbar_centers = hotbar_slot_centers(aspect, scale);
+    // Keep the left menu group's circle edges >= 6% screen width from the left
+    // edge even on ultrawide aspect ratios (lanes are height-unit based).
+    let menu_group_shift = ((0.062 * aspect + (D_MENU * scale) * 0.5) - MENU_LANES[0]).max(0.0);
     let mut buttons = Vec::with_capacity(32);
 
     if !ctx.dead {
@@ -599,10 +685,29 @@ pub fn overlay(
         {
             continue;
         }
+        let center = match button.action {
+            Kind::Input(GameInput::Slot1) => hotbar_centers[0],
+            Kind::Input(GameInput::Slot2) => hotbar_centers[1],
+            Kind::Input(GameInput::Slot3) => hotbar_centers[2],
+            Kind::Input(GameInput::Slot4) => hotbar_centers[3],
+            Kind::Input(GameInput::Slot5) => hotbar_centers[4],
+            _ if matches!(button.side, Side::Left) => center_of(
+                Side::Left,
+                button.lane + menu_group_shift,
+                button.row,
+                aspect,
+            ),
+            _ => center_of(button.side, button.lane, button.row, aspect),
+        };
+        let active = match button.action {
+            Kind::More => view.expanded,
+            Kind::Input(GameInput::ToggleWield) => ctx.wielding,
+            _ => false,
+        };
         buttons.push(Shown {
             index: offset + 1,
             action: Some(button.action),
-            center: center_of(button.side, button.lane, button.row, aspect),
+            center,
             diameter: button.diameter * scale,
             label: match button.label {
                 Label::Key(key) => localize(key),
@@ -610,13 +715,18 @@ pub fn overlay(
                 Label::Toggle { closed, open } => {
                     localize(if view.expanded { open } else { closed })
                 },
+                Label::Wield => localize(if ctx.wielding {
+                    "hud-touch-sheathe"
+                } else {
+                    "hud-touch-draw"
+                }),
             },
-            active: matches!(button.action, Kind::More) && view.expanded,
+            active,
         });
     }
 
-    // Anchored context column (same position closed, expanded, and on all pages).
-    for (tier_slot, input) in tier_inputs.iter().enumerate() {
+    // Anchored context column (each action at its own fixed slot, never compacted).
+    for (tier_slot, input) in ANCHOR_TIER_INPUTS.iter().enumerate() {
         if let Some(spec) = enabled_specs
             .iter()
             .find(|spec| spec.kind == Kind::Input(*input))
@@ -716,7 +826,10 @@ enum TouchBinding {
     Move {
         origin: Vec2<f32>,
         knob_px: Vec2<f32>,
+        /// Unboosted analog axis (magnitude <= 1); sprint boosts on emit.
         axis: Vec2<f32>,
+        /// Finger push length as a fraction of maximum stick travel (0..1).
+        norm: f32,
     },
     Look {
         last: Vec2<f32>,
@@ -746,6 +859,8 @@ pub struct TouchController {
     size_scale: f32,
     look_sensitivity_factor: f32,
     look_invert_y: bool,
+    sprinting: bool,
+    sprint_hold: f32,
 }
 
 /// Single-event look jump cap as a fraction of window height (prevents camera
@@ -766,6 +881,8 @@ impl TouchController {
             size_scale: 1.0,
             look_sensitivity_factor: 1.0,
             look_invert_y: false,
+            sprinting: false,
+            sprint_hold: 0.0,
         }
     }
 
@@ -843,10 +960,13 @@ impl TouchController {
             && position.y > height * MOVE_ZONE_MIN_Y
             && !self.has_move()
         {
+            self.sprinting = false;
+            self.sprint_hold = 0.0;
             self.touches.insert(id, TouchBinding::Move {
                 origin: position,
                 knob_px: Vec2::zero(),
                 axis: Vec2::zero(),
+                norm: 0.0,
             });
             events.push(TouchEvent::Move { x: 0.0, y: 0.0 });
         } else {
@@ -867,19 +987,25 @@ impl TouchController {
                 axis: prev_axis,
                 ..
             } => {
+                let travel_px = (STICK_TRAVEL * height * self.size_scale).max(1.0);
                 let (knob_px, axis) = stick_axis(origin, position, height, self.size_scale);
+                let norm = (knob_px.magnitude() / travel_px).min(1.0);
+                let prev_out = sprint_axis(prev_axis, self.sprinting);
+                if self.sprinting && norm < SPRINT_EXIT_FRAC {
+                    self.sprinting = false;
+                    self.sprint_hold = 0.0;
+                }
+                let out = sprint_axis(axis, self.sprinting);
                 self.touches.insert(id, TouchBinding::Move {
                     origin,
                     knob_px,
                     axis,
+                    norm,
                 });
-                if (axis - prev_axis).magnitude() > STICK_AXIS_EPSILON
-                    || (axis.magnitude_squared() == 0.0 && prev_axis.magnitude_squared() > 0.0)
+                if (out - prev_out).magnitude() > STICK_AXIS_EPSILON
+                    || (out.magnitude_squared() == 0.0 && prev_out.magnitude_squared() > 0.0)
                 {
-                    vec![TouchEvent::Move {
-                        x: axis.x,
-                        y: axis.y,
-                    }]
+                    vec![TouchEvent::Move { x: out.x, y: out.y }]
                 } else {
                     Vec::new()
                 }
@@ -904,13 +1030,58 @@ impl TouchController {
         }
     }
 
+    /// Advances outer-ring sprint by `dt` seconds. Holding the stick past
+    /// [`SPRINT_ENTER_FRAC`] for [`SPRINT_HOLD_SECS`] engages sprint
+    /// (full-speed 1.0 run axis, matching Veloren's analog full-run
+    /// magnitude); pulling inside [`SPRINT_EXIT_FRAC`] or releasing exits
+    /// it.
+    pub fn tick_sprint(&mut self, dt: f32) -> Vec<TouchEvent> {
+        let mut current = None;
+        for binding in self.touches.values() {
+            if let TouchBinding::Move { axis, norm, .. } = binding {
+                current = Some((*axis, *norm));
+                break;
+            }
+        }
+        let Some((axis, norm)) = current else {
+            self.sprinting = false;
+            self.sprint_hold = 0.0;
+            return Vec::new();
+        };
+        if self.sprinting {
+            if norm < SPRINT_EXIT_FRAC {
+                self.sprinting = false;
+                self.sprint_hold = 0.0;
+                let out = sprint_axis(axis, false);
+                return vec![TouchEvent::Move { x: out.x, y: out.y }];
+            }
+            Vec::new()
+        } else if norm >= SPRINT_ENTER_FRAC {
+            self.sprint_hold += dt.max(0.0);
+            if self.sprint_hold >= SPRINT_HOLD_SECS {
+                self.sprinting = true;
+                let out = sprint_axis(axis, true);
+                vec![TouchEvent::Move { x: out.x, y: out.y }]
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.sprint_hold = 0.0;
+            Vec::new()
+        }
+    }
+
     /// Handles finger up or cancellation.
     pub fn release(&mut self, id: u64) -> Vec<TouchEvent> {
         let Some(binding) = self.touches.remove(&id) else {
             return Vec::new();
         };
         match binding {
-            TouchBinding::Move { .. } => vec![TouchEvent::Move { x: 0.0, y: 0.0 }],
+            TouchBinding::Move { .. } => {
+                self.sprinting = false;
+                self.sprint_hold = 0.0;
+                vec![TouchEvent::Move { x: 0.0, y: 0.0 }]
+            },
             TouchBinding::Button(Kind::Input(input)) if self.count_input(input) == 0 => {
                 vec![TouchEvent::Button(input, false)]
             },
@@ -933,6 +1104,8 @@ impl TouchController {
         }
         let had_move = self.has_move();
         self.touches.clear();
+        self.sprinting = false;
+        self.sprint_hold = 0.0;
 
         let mut events: Vec<TouchEvent> = inputs
             .into_iter()
@@ -994,6 +1167,7 @@ impl TouchController {
             }
         }
 
+        stick.sprint = self.sprinting;
         TouchVisualState { pressed, stick }
     }
 }
@@ -1004,6 +1178,14 @@ fn clamp_length(v: Vec2<f32>, max_len: f32) -> Vec2<f32> {
         v * (max_len / len)
     } else {
         v
+    }
+}
+
+fn sprint_axis(base: Vec2<f32>, sprinting: bool) -> Vec2<f32> {
+    if sprinting && base.magnitude_squared() > 1e-6 {
+        base.normalized()
+    } else {
+        base
     }
 }
 
@@ -1324,11 +1506,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(tier, vec![
-            GameInput::Mount,
-            GameInput::Trade,
-            GameInput::StayFollow
-        ]);
+        assert_eq!(tier, ANCHOR_TIER_INPUTS.to_vec());
+        for (slot, input) in ANCHOR_TIER_INPUTS.iter().enumerate() {
+            let b = input_button(&closed, *input);
+            assert!((b.center.y - TIER_ROWS[slot]).abs() < 1e-6);
+        }
         assert!(!has_input(&closed, GameInput::ToggleChat));
 
         let mut riding = full_context();
@@ -1598,16 +1780,7 @@ mod tests {
     fn menus_and_hotbar_clear_minimap() {
         for aspect in ASPECTS {
             let buttons = shown_for(&full_context(), false, aspect);
-            for input in [
-                GameInput::Inventory,
-                GameInput::Diary,
-                GameInput::Escape,
-                GameInput::Slot1,
-                GameInput::Slot2,
-                GameInput::Slot3,
-                GameInput::Slot4,
-                GameInput::Slot5,
-            ] {
+            for input in [GameInput::Inventory, GameInput::Diary, GameInput::Escape] {
                 let button = input_button(&buttons, input);
                 assert!(
                     button.center.x + button.diameter / (2.0 * aspect) <= 0.67,
@@ -1657,6 +1830,273 @@ mod tests {
                 assert!(indexes.iter().all(|&index| index < COUNT));
             }
         }
+    }
+
+    #[test]
+    fn fixed_actions_never_shift_when_wielding_or_interact_changes() {
+        let fixed_inputs = [
+            GameInput::Inventory,
+            GameInput::Diary,
+            GameInput::Escape,
+            GameInput::Slot1,
+            GameInput::Slot2,
+            GameInput::Slot3,
+            GameInput::Slot4,
+            GameInput::Slot5,
+            GameInput::Jump,
+            GameInput::Secondary,
+            GameInput::Roll,
+            GameInput::Primary,
+            GameInput::ToggleWield,
+            GameInput::Interact,
+        ];
+        let mut unwield = full_context();
+        unwield.wielding = false;
+        unwield.has_mount_target = false;
+        unwield.has_trade_target = false;
+        unwield.has_stay_follow_target = false;
+
+        let mut wield = unwield;
+        wield.wielding = true;
+
+        let mut no_interact = wield;
+        no_interact.has_interactable = false;
+
+        for aspect in ASPECTS {
+            for scale in SCALES {
+                let base = overlay(
+                    &unwield,
+                    ViewConfig {
+                        expanded: false,
+                        page: 0,
+                        size_scale: scale,
+                    },
+                    aspect,
+                    str::to_owned,
+                )
+                .buttons;
+                for (ctx, expanded) in [
+                    (&unwield, true),
+                    (&wield, false),
+                    (&wield, true),
+                    (&no_interact, true),
+                ] {
+                    let frame = overlay(
+                        ctx,
+                        ViewConfig {
+                            expanded,
+                            page: 0,
+                            size_scale: scale,
+                        },
+                        aspect,
+                        str::to_owned,
+                    );
+                    for page in 0..frame.page_count {
+                        let p_frame = overlay(
+                            ctx,
+                            ViewConfig {
+                                expanded,
+                                page,
+                                size_scale: scale,
+                            },
+                            aspect,
+                            str::to_owned,
+                        );
+                        for input in fixed_inputs {
+                            if input == GameInput::Interact && !ctx.has_interactable {
+                                continue;
+                            }
+                            let b = input_button(&p_frame.buttons, input);
+                            let base_b = input_button(&base, input);
+                            assert_eq!(
+                                b.center, base_b.center,
+                                "{input:?} shifted on state/more/page change at aspect {aspect:.2}"
+                            );
+                            assert_eq!(b.diameter, base_b.diameter);
+                        }
+                        let wield_buttons: Vec<_> = p_frame
+                            .buttons
+                            .iter()
+                            .filter(|b| b.action == Some(Kind::Input(GameInput::ToggleWield)))
+                            .collect();
+                        assert_eq!(wield_buttons.len(), 1);
+                        for anchor in ANCHOR_TIER_INPUTS {
+                            let cur = p_frame
+                                .buttons
+                                .iter()
+                                .find(|b| b.action == Some(Kind::Input(anchor)));
+                            let bas = base.iter().find(|b| b.action == Some(Kind::Input(anchor)));
+                            if let (Some(c), Some(b0)) = (cur, bas) {
+                                assert_eq!(c.center, b0.center, "{anchor:?} anchor moved");
+                                assert_eq!(c.diameter, b0.diameter);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let unw = shown_for(&unwield, false, 16.0 / 9.0);
+        let w = shown_for(&wield, false, 16.0 / 9.0);
+        let b_unw = input_button(&unw, GameInput::ToggleWield);
+        let b_w = input_button(&w, GameInput::ToggleWield);
+        assert_ne!(b_unw.label, b_w.label);
+        assert!(!b_unw.active && b_w.active);
+    }
+
+    #[test]
+    fn more_grid_hugs_thumb_and_anchors_stay_put() {
+        let ctx = full_context();
+        let closed = overlay(&ctx, ViewConfig::default(), 16.0 / 9.0, str::to_owned);
+        let open = overlay(
+            &ctx,
+            ViewConfig {
+                expanded: true,
+                page: 0,
+                size_scale: 1.0,
+            },
+            16.0 / 9.0,
+            str::to_owned,
+        );
+        let more_closed = kind_button(&closed.buttons, Kind::More).unwrap();
+        let more_open = kind_button(&open.buttons, Kind::More).unwrap();
+        assert_eq!(more_closed.center, more_open.center);
+        assert!(more_open.active);
+
+        let cells: Vec<_> = open.buttons.iter().filter(|b| is_grid_cell(b)).collect();
+        assert!(!cells.is_empty());
+        let rightmost = cells
+            .iter()
+            .max_by(|a, b| a.center.x.partial_cmp(&b.center.x).unwrap())
+            .unwrap();
+        for cell in &cells {
+            assert!(cell.center.x < more_open.center.x);
+        }
+        assert!(
+            rightmost.center.x > 0.54,
+            "expanded grid still sits too far from right thumb: rightmost x={}",
+            rightmost.center.x
+        );
+
+        for input in [
+            GameInput::Primary,
+            GameInput::Secondary,
+            GameInput::Roll,
+            GameInput::Jump,
+            GameInput::ToggleWield,
+        ] {
+            assert_eq!(
+                input_button(&closed.buttons, input).center,
+                input_button(&open.buttons, input).center
+            );
+        }
+    }
+
+    #[test]
+    fn top_menu_and_hotbar_respect_thumb_and_safe_margins() {
+        for aspect in ASPECTS {
+            for scale in SCALES {
+                let frame = overlay(
+                    &full_context(),
+                    ViewConfig {
+                        expanded: true,
+                        page: 0,
+                        size_scale: scale,
+                    },
+                    aspect,
+                    str::to_owned,
+                );
+                for input in [GameInput::Inventory, GameInput::Diary, GameInput::Escape] {
+                    let b = input_button(&frame.buttons, input);
+                    assert!(b.center.y >= 0.085, "{input:?} too close to top");
+                    assert!(
+                        b.center.x - (b.diameter * 0.5) / aspect >= 0.06,
+                        "{input:?} too close to left edge"
+                    );
+                }
+                for input in [
+                    GameInput::Slot1,
+                    GameInput::Slot2,
+                    GameInput::Slot3,
+                    GameInput::Slot4,
+                    GameInput::Slot5,
+                ] {
+                    let b = input_button(&frame.buttons, input);
+                    if aspect >= 16.0 / 9.0 {
+                        assert!((b.center.y - ROW_HOTBAR).abs() < 1e-5);
+                    }
+                    let dx = (b.center.x - STICK_X) * aspect;
+                    let dy = b.center.y - STICK_Y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    assert!(
+                        dist >= (b.diameter + D_STICK * scale) * 0.5 + MIN_GAP - 1e-4,
+                        "{input:?} overlaps stick at aspect {aspect:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stick_sprint_engages_after_hold_and_releases_with_hysteresis() {
+        let (w, h) = (1920.0, 1080.0);
+        let travel_px = STICK_TRAVEL * h;
+        let origin = Vec2::new(300.0, 800.0);
+        let mut tc = TouchController::new();
+        tc.set_params(1.0, 1.0, false);
+        tc.press(&[], 1, origin, w, h);
+
+        let ev = tc.move_to(1, origin + Vec2::new(0.0, -travel_px * 0.86), h);
+        assert_eq!(ev.len(), 1);
+        let TouchEvent::Move { x: _, y } = ev[0] else {
+            panic!("expected move")
+        };
+        assert!(
+            y > 0.78 && y < 0.98,
+            "pre-sprint speed should be < 1.0: {y}"
+        );
+
+        assert!(tc.tick_sprint(0.1).is_empty());
+        assert!(tc.tick_sprint(0.1).is_empty());
+        assert!(!tc.visual_state(w, h).stick.sprint);
+
+        let ev = tc.tick_sprint(0.06);
+        assert_eq!(ev.len(), 1);
+        let TouchEvent::Move { x, y } = ev[0] else {
+            panic!("expected sprint move")
+        };
+        assert!(x.abs() < 1e-4 && (y - 1.0).abs() < 1e-4);
+        assert!(tc.visual_state(w, h).stick.sprint);
+
+        tc.move_to(1, origin + Vec2::new(0.0, -travel_px * 0.74), h);
+        assert!(tc.tick_sprint(0.05).is_empty());
+        assert!(tc.visual_state(w, h).stick.sprint);
+
+        let frame = overlay(
+            &full_context(),
+            ViewConfig::default(),
+            16.0 / 9.0,
+            str::to_owned,
+        );
+        let regs = regions(&frame.buttons);
+        let atk = button_pos(&regs, Kind::Input(GameInput::Primary), w, h);
+        assert_eq!(tc.press(&regs, 2, atk, w, h), vec![TouchEvent::Button(
+            GameInput::Primary,
+            true
+        )]);
+        assert!(!tc.release(2).is_empty());
+        assert!(tc.visual_state(w, h).stick.sprint);
+
+        let ev = tc.move_to(1, origin + Vec2::new(0.0, -travel_px * 0.68), h);
+        assert_eq!(ev.len(), 1);
+        assert!(!tc.visual_state(w, h).stick.sprint);
+
+        tc.move_to(1, origin + Vec2::new(0.0, -travel_px * 0.92), h);
+        let ev = tc.tick_sprint(0.3);
+        assert_eq!(ev.len(), 1);
+        assert!(tc.visual_state(w, h).stick.sprint);
+        assert_eq!(tc.release(1), vec![TouchEvent::Move { x: 0.0, y: 0.0 }]);
+        assert!(!tc.visual_state(w, h).stick.sprint);
     }
 
     // -----------------------------------------------------------------------

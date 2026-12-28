@@ -1657,7 +1657,9 @@ impl Hud {
             #[cfg(target_os = "android")]
             {
                 self.touch_regions.clear();
-                if self.show.want_grab {
+                let touch_preview = matches!(self.show.open_windows, Windows::Settings)
+                    && matches!(self.show.settings_tab, SettingsTab::Gameplay);
+                if self.show.want_grab || touch_preview {
                     let char_state = char_states.get(me);
                     let inventory = inventories.get(me);
                     let has_mount_target = entity_interactables
@@ -1749,11 +1751,13 @@ impl Hud {
                     });
                     self.touch_page = frame.page;
                     self.touch_page_count = frame.page_count;
-                    self.touch_regions = touch_buttons::regions(&frame.buttons);
+                    if !touch_preview {
+                        self.touch_regions = touch_buttons::regions(&frame.buttons);
+                    }
 
-                    if self.ids.android_touch_controls.len() < touch_buttons::COUNT * 4 {
+                    if self.ids.android_touch_controls.len() < touch_buttons::COUNT * 5 {
                         self.ids.android_touch_controls.resize(
-                            touch_buttons::COUNT * 4,
+                            touch_buttons::COUNT * 5,
                             &mut ui_widgets.widget_id_generator(),
                         );
                     }
@@ -1782,8 +1786,27 @@ impl Hud {
                             opacity
                         };
 
+                        if stick.sprint {
+                            widget::Circle::fill(base_r * 1.13)
+                                .rgba(0.22, 0.90, 1.0, (opacity * 1.1).min(1.0))
+                                .x_y(base_x, base_y)
+                                .set(
+                                    self.ids.android_touch_controls[4 * touch_buttons::COUNT],
+                                    ui_widgets,
+                                );
+                        }
+                        let outer_stick_col = if stick.sprint {
+                            (0.25, 0.90, 1.0, (base_alpha * 0.90).min(1.0))
+                        } else {
+                            (0.70, 0.78, 0.86, (base_alpha * 0.55).min(1.0))
+                        };
                         widget::Circle::fill(base_r)
-                            .rgba(0.70, 0.78, 0.86, (base_alpha * 0.55).min(1.0))
+                            .rgba(
+                                outer_stick_col.0,
+                                outer_stick_col.1,
+                                outer_stick_col.2,
+                                outer_stick_col.3,
+                            )
                             .x_y(base_x, base_y)
                             .set(
                                 self.ids.android_touch_controls[3 * touch_buttons::COUNT],
@@ -1849,7 +1872,7 @@ impl Hud {
 
                         let chars = button.label.chars().count().max(1) as f64;
                         let font_size =
-                            (size * 0.20).min(size * 0.86 / chars).clamp(8.0, 22.0) as u32;
+                            (size * 0.24).min(size * 0.76 / chars).clamp(8.0, 21.0) as u32;
                         Text::new(&button.label)
                             .font_id(self.fonts.cyri.conrod_id)
                             .font_size(self.fonts.cyri.scale(font_size))

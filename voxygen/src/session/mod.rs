@@ -358,6 +358,15 @@ impl SessionState {
     ) -> Result<TickAction, Error> {
         span!(_guard, "tick", "Session::tick");
 
+        #[cfg(target_os = "android")]
+        {
+            let sprint_events = self.touch_controller.tick_sprint(dt.as_secs_f32());
+            if !sprint_events.is_empty() {
+                self.apply_android_touch_events(sprint_events, global_state);
+                self.sync_android_touch_visuals(global_state);
+            }
+        }
+
         let mut client = self.client.borrow_mut();
         self.scene.maintain_debug_hitboxes(
             &client,
