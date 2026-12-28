@@ -7,6 +7,7 @@ uniform sampler s_src_color;
 layout(set = 0, binding = 2)
 uniform u_locals {
     vec2 halfpixel;
+    vec2 pad;
 };
 
 layout(location = 0) in vec2 uv;

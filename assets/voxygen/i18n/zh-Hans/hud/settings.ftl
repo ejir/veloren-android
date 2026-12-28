@@ -191,3 +191,6 @@ hud-settings-keybind-helper =
     鼠标 2 键取消设置
 hud-settings-subtitles = 字幕
 hud-settings-show_all_recipes = 显示所有配方
+hud-settings-touch_opacity = 虚拟按键不透明度
+hud-settings-touch_size_scale = 虚拟按键大小
+hud-settings-touch_look_sensitivity = 触屏视角灵敏度

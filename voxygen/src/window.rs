@@ -494,6 +494,8 @@ impl Window {
         self.suspended = true;
     }
 
+    pub fn is_suspended(&self) -> bool { self.suspended }
+
     /// The platform made the native window available again (Android resume
     /// after the app was backgrounded). The old surface belongs to the window
     /// that was destroyed, so it has to be rebuilt — but the new window may

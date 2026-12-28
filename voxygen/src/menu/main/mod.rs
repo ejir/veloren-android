@@ -27,8 +27,7 @@ use credentialstore::*;
 use i18n::{LocalizationGuard, LocalizationHandle, fluent_args};
 #[cfg(feature = "singleplayer")]
 use server::ServerInitStage;
-#[cfg(any(feature = "singleplayer", feature = "plugins"))]
-use specs::WorldExt;
+#[cfg(feature = "plugins")] use specs::WorldExt;
 use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
 use tokio::{
     runtime,

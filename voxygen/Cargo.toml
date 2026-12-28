@@ -38,8 +38,9 @@ tracy-memory = ["tracy"]
 plugins = ["client/plugins", "server/plugins", "anim/plugins", "common/plugins"]
 egui-ui = ["voxygen-egui", "egui", "egui-wgpu", "egui-winit"]
 shaderc-from-source = ["shaderc/build-from-source"]
-# Android NativeActivity build: compile shaderc with the NDK instead of relying on a host library.
-android = ["shaderc-from-source"]
+# Android NativeActivity build: compile shaderc with the NDK instead of relying on a
+# host library, and bundle the in-process server for offline singleplayer.
+android = ["shaderc-from-source", "singleplayer"]
 discord = ["discord-sdk"]
 bin_cmd_doc_gen = []
 

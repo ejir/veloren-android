@@ -32,7 +32,7 @@ layout(location = 8) in float model_wind_sway; // NOTE: this only varies per mod
 layout(location = 9) in uvec4 model_vox; // NOTE: this could fit in less bits
 
 layout(set = 0, binding = 15) restrict readonly buffer sprite_verts {
-    uint verts[];
+    uvec4 verts[];
 };
 
 layout (std140, set = 3, binding = 0)
@@ -172,7 +172,7 @@ void main() {
     // Index of the vertex data in the 1D vertex texture
     uint vertex_index = vert_page_index;
 
-    uint v_pos_norm = verts[vertex_index];
+    uint v_pos_norm = verts[vertex_index >> 2u][vertex_index & 3u];
 
     // Expand the model vertex position bits into float values
     // TODO: Use this instead, see [https://gitlab.com/veloren/veloren/-/merge_requests/3091]

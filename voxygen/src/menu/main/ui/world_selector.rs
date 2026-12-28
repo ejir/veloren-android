@@ -44,6 +44,7 @@ pub struct Screen {
     worlds_buttons: Vec<button::State>,
 
     selection_list: scrollable::State,
+    options_scroll: scrollable::State,
 
     world_name: text_input::State,
     map_seed: text_input::State,
@@ -64,6 +65,10 @@ pub struct Screen {
 }
 
 impl Screen {
+    pub fn is_input_focused(&self) -> bool {
+        self.world_name.is_focused() || self.map_seed.is_focused()
+    }
+
     pub(super) fn view(
         &mut self,
         fonts: &IcedFonts,
@@ -201,7 +206,7 @@ impl Screen {
             pub const DAY_LENGTH_MIN: f64 = 10.0;
             pub const DAY_LENGTH_MAX: f64 = 60.0;
 
-            let mut gen_content = vec![
+            let mut gen_content: Vec<Element<'_, Message>> = vec![
                 BackgroundContainer::new(
                     Image::new(imgs.input_bg)
                         .width(Length::Units(230))
@@ -523,6 +528,7 @@ impl Screen {
             }
 
             let mut world_buttons = vec![];
+            let mut bottom_items = Vec::new();
 
             if world.gen_opts.is_none() && can_edit {
                 let create_custom = Container::new(neat_button(
@@ -566,7 +572,7 @@ impl Screen {
 
             world_buttons.push(delete.into());
 
-            gen_content.push(Row::with_children(world_buttons).into());
+            bottom_items.push(Row::with_children(world_buttons).into());
 
             let play_button = Container::new(neat_button(
                 &mut self.play_button,
@@ -582,9 +588,29 @@ impl Screen {
             .center_x()
             .max_width(200);
 
-            gen_content.push(play_button.into());
+            bottom_items.push(play_button.into());
 
-            let gen_opts = Column::with_children(gen_content).align_items(Align::Center);
+            // Keep Play and world management buttons pinned below a scrollable
+            // settings area so custom-generation options never push them off a
+            // touch screen.
+            let options_list = Scrollable::new(&mut self.options_scroll)
+                .height(Length::Fill)
+                .align_items(Align::Center)
+                .spacing(8);
+            let options_list = gen_content
+                .into_iter()
+                .fold(options_list, |scrollable, child| scrollable.push(child));
+            let bottom_bar = Column::with_children(bottom_items)
+                .align_items(Align::Center)
+                .spacing(8)
+                .width(Length::Fill);
+
+            let gen_opts = Column::with_children(vec![options_list.into(), bottom_bar.into()])
+                .height(Length::Fill)
+                .padding(iced::Padding {
+                    bottom: 15,
+                    ..iced::Padding::new(0)
+                });
 
             let opts_menu = BackgroundContainer::new(
                 CompoundGraphic::from_graphics(vec![
@@ -644,7 +670,11 @@ impl Screen {
                             Some(yes_msg),
                         ),
                     ])
-                    .height(Length::Units(28))
+                    .height(Length::Units(if cfg!(target_os = "android") {
+                        44
+                    } else {
+                        28
+                    }))
                     .spacing(30)
                     .into(),
                 ])

@@ -241,7 +241,22 @@ impl SingleplayerWorlds {
 
         write_world_meta(&new_world);
 
-        self.worlds.push(new_world)
+        self.worlds.push(new_world);
+        self.current = Some(self.worlds.len() - 1);
+    }
+
+    /// Ensures a world is selected, creating and selecting a default
+    /// prebuilt-map world when none exist yet. Used by touch builds where
+    /// requiring an extra tap on an empty list would otherwise be needed
+    /// before Play is shown.
+    pub fn ensure_selection(&mut self) {
+        if self.current().is_none() {
+            if self.worlds.is_empty() {
+                self.new_world();
+            } else {
+                self.current = Some(0);
+            }
+        }
     }
 
     pub fn save_current_meta(&self) {
@@ -372,5 +387,55 @@ mod version {
                     None
                 },
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_worlds(label: &str) -> (PathBuf, SingleplayerWorlds) {
+        let dir = std::env::temp_dir().join(format!(
+            "veloren-singleplayer-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let worlds_folder = dir.join("worlds");
+        (dir, SingleplayerWorlds {
+            worlds: Vec::new(),
+            current: None,
+            worlds_folder,
+        })
+    }
+
+    #[test]
+    fn new_world_is_selected_immediately() {
+        let (dir, mut worlds) = temp_worlds("new-selects");
+        worlds.new_world();
+        worlds.new_world();
+        assert_eq!(worlds.worlds.len(), 2);
+        assert_eq!(worlds.current, Some(1));
+        assert!(
+            worlds
+                .current()
+                .is_some_and(|w| w.map_path.ends_with("map.bin"))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_selection_creates_or_selects_a_world() {
+        let (dir, mut worlds) = temp_worlds("ensure");
+        worlds.ensure_selection();
+        assert_eq!(worlds.worlds.len(), 1);
+        assert_eq!(worlds.current, Some(0));
+
+        worlds.current = None;
+        worlds.new_world();
+        worlds.current = None;
+        worlds.ensure_selection();
+        assert_eq!(worlds.worlds.len(), 2);
+        assert_eq!(worlds.current, Some(0));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -93,36 +93,6 @@ enum TickAction {
     Disconnect,
 }
 
-#[cfg(target_os = "android")]
-#[derive(Clone, Copy)]
-enum AndroidTouchControl {
-    Move {
-        origin: Vec2<f32>,
-    },
-    Look {
-        last: Vec2<f32>,
-    },
-    Button(GameInput),
-    /// The "More" button. Acts on press only and sends no input.
-    More,
-}
-
-/// Returns the touch button under `position`. The buttons come from the HUD,
-/// which draws them, so a tap always matches what is on screen.
-#[cfg(target_os = "android")]
-fn android_touch_button(
-    regions: &[crate::hud::touch_buttons::Region],
-    position: Vec2<f32>,
-    width: f32,
-    height: f32,
-) -> Option<crate::hud::touch_buttons::Kind> {
-    regions.iter().find_map(|region| {
-        region
-            .contains(position, width, height)
-            .then_some(region.action)
-    })
-}
-
 #[derive(Default)]
 pub struct PlayerDebugLines {
     pub chunk_normal: Option<DebugShapeId>,
@@ -140,7 +110,7 @@ pub struct SessionState {
     inputs: comp::ControllerInputs,
     inputs_state: HashSet<GameInput>,
     #[cfg(target_os = "android")]
-    android_touches: HashMap<u64, AndroidTouchControl>,
+    touch_controller: crate::hud::touch_buttons::TouchController,
     selected_block: Block,
     walk_forward_dir: Vec2<f32>,
     walk_right_dir: Vec2<f32>,
@@ -216,7 +186,7 @@ impl SessionState {
             inputs: comp::ControllerInputs::default(),
             inputs_state: HashSet::new(),
             #[cfg(target_os = "android")]
-            android_touches: HashMap::new(),
+            touch_controller: crate::hud::touch_buttons::TouchController::new(),
             hud,
             selected_block: Block::new(BlockKind::Misc, Rgb::broadcast(255)),
             walk_forward_dir,
@@ -249,23 +219,63 @@ impl SessionState {
     }
 
     #[cfg(target_os = "android")]
-    fn release_android_touches(&mut self, global_state: &mut GlobalState) {
-        for (_, control) in self.android_touches.drain() {
-            match control {
-                AndroidTouchControl::Move { .. } => {
+    fn sync_android_touch_params(&mut self, global_state: &GlobalState) {
+        let gameplay = &global_state.settings.gameplay;
+        self.touch_controller.set_params(
+            gameplay.touch.size_scale.clamp(0.85, 1.15),
+            (gameplay.pan_sensitivity as f32 / 100.0)
+                * gameplay.touch.look_sensitivity.clamp(0.4, 2.5),
+            gameplay.mouse_y_inversion,
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_touch_visuals(&mut self, global_state: &GlobalState) {
+        let size = global_state.window.window().inner_size();
+        let visuals = self
+            .touch_controller
+            .visual_state(size.width as f32, size.height as f32);
+        self.hud.set_touch_visuals(visuals);
+    }
+
+    #[cfg(target_os = "android")]
+    fn apply_android_touch_events(
+        &mut self,
+        events: Vec<crate::hud::touch_buttons::TouchEvent>,
+        global_state: &mut GlobalState,
+    ) {
+        use crate::hud::touch_buttons::TouchEvent;
+        for event in events {
+            match event {
+                TouchEvent::Move { x, y } => {
                     global_state
                         .window
-                        .send_event(Event::AnalogGameInput(AnalogGameInput::MovementX(0.0)));
+                        .send_event(Event::AnalogGameInput(AnalogGameInput::MovementX(x)));
                     global_state
                         .window
-                        .send_event(Event::AnalogGameInput(AnalogGameInput::MovementY(0.0)));
+                        .send_event(Event::AnalogGameInput(AnalogGameInput::MovementY(y)));
                 },
-                AndroidTouchControl::Button(button) => global_state
-                    .window
-                    .send_event(Event::InputUpdate(button, false)),
-                AndroidTouchControl::More | AndroidTouchControl::Look { .. } => {},
+                TouchEvent::Button(button, pressed) => {
+                    global_state
+                        .window
+                        .send_event(Event::InputUpdate(button, pressed));
+                },
+                TouchEvent::ToggleMore => self.hud.toggle_touch_more(),
+                TouchEvent::NextPage => self.hud.next_touch_page(),
+                TouchEvent::Look { dx, dy } => {
+                    global_state
+                        .window
+                        .send_event(Event::CursorPan(Vec2::new(dx, dy)));
+                },
             }
         }
+    }
+
+    #[cfg(target_os = "android")]
+    fn release_android_touches(&mut self, global_state: &mut GlobalState) {
+        let events = self.touch_controller.release_all();
+        self.apply_android_touch_events(events, global_state);
+        self.sync_android_touch_visuals(global_state);
     }
 
     #[cfg(target_os = "android")]
@@ -291,93 +301,17 @@ impl SessionState {
             return;
         }
 
-        match phase {
+        self.sync_android_touch_params(global_state);
+        let events = match phase {
             TouchPhase::Started => {
-                use crate::hud::touch_buttons::Kind;
-                let control = if let Some(action) =
-                    android_touch_button(self.hud.touch_regions(), position, width, height)
-                {
-                    match action {
-                        Kind::Input(button) => {
-                            global_state
-                                .window
-                                .send_event(Event::InputUpdate(button, true));
-                            AndroidTouchControl::Button(button)
-                        },
-                        Kind::More => {
-                            self.hud.toggle_touch_more();
-                            AndroidTouchControl::More
-                        },
-                    }
-                } else if position.x < width * 0.42 && position.y > height * 0.32 {
-                    global_state
-                        .window
-                        .send_event(Event::AnalogGameInput(AnalogGameInput::MovementX(0.0)));
-                    global_state
-                        .window
-                        .send_event(Event::AnalogGameInput(AnalogGameInput::MovementY(0.0)));
-                    AndroidTouchControl::Move { origin: position }
-                } else {
-                    AndroidTouchControl::Look { last: position }
-                };
-                self.android_touches.insert(id, control);
+                self.touch_controller
+                    .press(self.hud.touch_regions(), id, position, width, height)
             },
-            TouchPhase::Moved => {
-                if let Some(control) = self.android_touches.get_mut(&id) {
-                    match control {
-                        AndroidTouchControl::Move { origin } => {
-                            let radius = (height * 0.13).max(1.0);
-                            let mut axis = (position - *origin) / radius;
-                            if axis.magnitude_squared() < 0.01 {
-                                axis = Vec2::zero();
-                            } else if axis.magnitude_squared() > 1.0 {
-                                axis = axis.normalized();
-                            }
-                            global_state.window.send_event(Event::AnalogGameInput(
-                                AnalogGameInput::MovementX(axis.x),
-                            ));
-                            global_state.window.send_event(Event::AnalogGameInput(
-                                AnalogGameInput::MovementY(-axis.y),
-                            ));
-                        },
-                        AndroidTouchControl::Look { last } => {
-                            let delta = position - *last;
-                            *last = position;
-                            let sensitivity =
-                                global_state.settings.gameplay.pan_sensitivity as f32 / 100.0;
-                            let invert_y = if global_state.settings.gameplay.mouse_y_inversion {
-                                -1.0
-                            } else {
-                                1.0
-                            };
-                            global_state.window.send_event(Event::CursorPan(Vec2::new(
-                                delta.x * sensitivity,
-                                delta.y * sensitivity * invert_y,
-                            )));
-                        },
-                        AndroidTouchControl::Button(_) | AndroidTouchControl::More => {},
-                    }
-                }
-            },
-            TouchPhase::Ended | TouchPhase::Cancelled => {
-                if let Some(control) = self.android_touches.remove(&id) {
-                    match control {
-                        AndroidTouchControl::Move { .. } => {
-                            global_state.window.send_event(Event::AnalogGameInput(
-                                AnalogGameInput::MovementX(0.0),
-                            ));
-                            global_state.window.send_event(Event::AnalogGameInput(
-                                AnalogGameInput::MovementY(0.0),
-                            ));
-                        },
-                        AndroidTouchControl::Button(button) => global_state
-                            .window
-                            .send_event(Event::InputUpdate(button, false)),
-                        AndroidTouchControl::More | AndroidTouchControl::Look { .. } => {},
-                    }
-                }
-            },
-        }
+            TouchPhase::Moved => self.touch_controller.move_to(id, position, height),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.touch_controller.release(id),
+        };
+        self.apply_android_touch_events(events, global_state);
+        self.sync_android_touch_visuals(global_state);
     }
 
     /// Possibly lock the camera zoom depending on the current behaviour, and
@@ -423,6 +357,15 @@ impl SessionState {
         outcomes: &mut Vec<Outcome>,
     ) -> Result<TickAction, Error> {
         span!(_guard, "tick", "Session::tick");
+
+        #[cfg(target_os = "android")]
+        {
+            let sprint_events = self.touch_controller.tick_sprint(dt.as_secs_f32());
+            if !sprint_events.is_empty() {
+                self.apply_android_touch_events(sprint_events, global_state);
+                self.sync_android_touch_visuals(global_state);
+            }
+        }
 
         let mut client = self.client.borrow_mut();
         self.scene.maintain_debug_hitboxes(
@@ -1944,6 +1887,20 @@ impl PlayState for SessionState {
                 },
                 inverted_interactable_map,
             );
+
+            #[cfg(target_os = "android")]
+            {
+                self.sync_android_touch_params(global_state);
+                if !global_state.window.is_cursor_grabbed() {
+                    self.release_android_touches(global_state);
+                } else {
+                    let events = self
+                        .touch_controller
+                        .retain_available(self.hud.touch_regions());
+                    self.apply_android_touch_events(events, global_state);
+                    self.sync_android_touch_visuals(global_state);
+                }
+            }
 
             // Maintain egui (debug interface)
             #[cfg(feature = "egui-ui")]

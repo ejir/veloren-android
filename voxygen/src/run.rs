@@ -31,6 +31,9 @@ pub fn run(
     let mut poll_span = None;
     let mut event_span = None;
 
+    #[cfg(target_os = "android")]
+    let mut android_paused_by_suspend = false;
+
     #[expect(deprecated)]
     event_loop.run(move |event, event_loop| {
         // Continuously run loop since we handle sleeping
@@ -93,7 +96,9 @@ pub fn run(
             winit::event::Event::WindowEvent { event, .. } => {
                 span!(_guard, "Handle WindowEvent");
 
-                if let winit::event::WindowEvent::Focused(focused) = event {
+                if let winit::event::WindowEvent::Focused(focused) = event
+                    && (focused || !global_state.window.is_suspended())
+                {
                     global_state.audio.set_master_volume(if focused {
                         global_state.settings.audio.master_volume.get_checked()
                     } else {
@@ -119,11 +124,39 @@ pub fn run(
             // surface must be rebuilt for the new window, or the screen stays black.
             winit::event::Event::Resumed => {
                 global_state.window.handle_resumed();
+                #[cfg(target_os = "android")]
+                if android_paused_by_suspend {
+                    android_paused_by_suspend = false;
+                    global_state.unpause();
+                    global_state
+                        .audio
+                        .set_master_volume(global_state.settings.audio.master_volume.get_checked());
+                }
             },
             winit::event::Event::Suspended => {
                 global_state.window.handle_suspended();
+                #[cfg(target_os = "android")]
+                {
+                    // Freeze offline singleplayer and silence audio while
+                    // backgrounded, but preserve a manual pause across resume.
+                    android_paused_by_suspend = !global_state.paused();
+                    global_state.pause();
+                    global_state.audio.set_master_volume(0.0);
+                    global_state
+                        .settings
+                        .save_to_file_warn(&global_state.config_dir);
+                    global_state
+                        .profile
+                        .save_to_file_warn(&global_state.config_dir);
+                }
             },
             winit::event::Event::LoopExiting => {
+                #[cfg(feature = "singleplayer")]
+                {
+                    // Stop and join the embedded server so character and rtsim
+                    // saves complete before the process exits.
+                    global_state.singleplayer = crate::singleplayer::SingleplayerState::None;
+                }
                 // Save any unsaved changes to settings and profile
                 global_state
                     .settings
