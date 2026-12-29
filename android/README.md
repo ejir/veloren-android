@@ -168,6 +168,34 @@ Reset Gameplay Settings, strings in English and Simplified Chinese):
 - **Touch camera sensitivity** (`0.4`–`2.5`, default `1.00`): Multiplier on the
   screen-height-normalised touch camera sensitivity.
 
+## Troubleshooting
+
+- **`Veloren assets are missing or Git LFS files have not been fetched`** —
+  `stageVelorenAssets` checks `assets/common/canary.canary` before staging the
+  asset tree. Fetch the LFS objects in the repository root with
+  `git lfs install && git lfs pull`, then retry the Gradle build.
+- **`NDK libc++_shared.so not found`** — the build copies the prebuilt C++
+  runtime from `android.ndkDirectory`, which must be NDK `28.0.13004108`.
+  Install the pinned version with
+  `sdkmanager --install "ndk;28.0.13004108"` and make sure `ANDROID_HOME` (or
+  `ANDROID_SDK_ROOT`) points to the SDK that contains it.
+- **Release build fails the signing check** — `verifyReleaseSigning` requires
+  `ANDROID_RELEASE_KEYSTORE_PATH`, `ANDROID_RELEASE_KEYSTORE_PASSWORD`,
+  `ANDROID_RELEASE_KEY_ALIAS`, and `ANDROID_RELEASE_KEY_PASSWORD`, and checks
+  that the keystore file exists. CI additionally decodes
+  `ANDROID_RELEASE_KEYSTORE_BASE64` and validates the JKS alias and key
+  password with `keytool` before building. Always reuse the same keystore for
+  updates so existing installs can be upgraded.
+- **`UnsatisfiedLinkError` on launch** — the APK ships `arm64-v8a` libraries
+  only and requires `minSdk 26`; x86 emulators and 32-bit devices are not
+  supported. Test on an arm64 device or emulator with Vulkan/OpenGL ES 3
+  support.
+- **Slow first launch or low storage** — NativeActivity extracts the bundled
+  assets into private app storage once per asset version (~450 MB). Clear
+  enough space before installing. Clearing the app's data repeats the
+  extraction and also deletes local singleplayer worlds stored under
+  `userdata/singleplayer_worlds/`, so use **Save and quit** before uninstalling.
+
 ## Current scope
 
 This is an early porting path, not a release-ready Android client. It targets
