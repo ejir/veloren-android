@@ -147,3 +147,5 @@ hud-touch-respawn = Respawn
 hud-touch-more = More
 hud-touch-less = Less
 hud-touch-chat = Chat
+hud-chat-send = Send
+hud-touch-chat-hide = Hide

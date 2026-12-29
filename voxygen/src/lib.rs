@@ -11,6 +11,7 @@
 
 #[macro_use]
 pub mod ui;
+#[cfg(target_os = "android")] mod android_ime;
 #[cfg(target_os = "android")] mod android_log;
 pub mod app;
 pub mod audio;

@@ -262,6 +262,7 @@ impl SessionState {
                 },
                 TouchEvent::ToggleMore => self.hud.toggle_touch_more(),
                 TouchEvent::NextPage => self.hud.next_touch_page(),
+                TouchEvent::ChatSend => self.hud.request_android_chat_send(),
                 TouchEvent::Look { dx, dy } => {
                     global_state
                         .window

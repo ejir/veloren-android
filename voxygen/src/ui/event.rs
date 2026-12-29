@@ -215,6 +215,7 @@ fn conrod_convert_event(
                 event::ElementState::Released => Input::Release(button),
             }
         },
+        WindowEvent::Ime(winit::event::Ime::Commit(text)) => Input::Text(text.clone()),
         WindowEvent::RedrawRequested => Input::Redraw,
         _ => return None,
     })

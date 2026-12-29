@@ -1413,6 +1413,10 @@ pub struct Hud {
     touch_page_count: usize,
     #[cfg(target_os = "android")]
     touch_visuals: touch_buttons::TouchVisualState,
+    #[cfg(target_os = "android")]
+    touch_chat_send_pending: bool,
+    #[cfg(target_os = "android")]
+    ime_allowed: bool,
 }
 
 impl Hud {
@@ -1537,6 +1541,10 @@ impl Hud {
             touch_page_count: 1,
             #[cfg(target_os = "android")]
             touch_visuals: touch_buttons::TouchVisualState::default(),
+            #[cfg(target_os = "android")]
+            touch_chat_send_pending: false,
+            #[cfg(target_os = "android")]
+            ime_allowed: false,
         }
     }
 
@@ -1579,6 +1587,17 @@ impl Hud {
         if self.touch_page_count > 1 {
             self.touch_page = (self.touch_page + 1) % self.touch_page_count;
         }
+    }
+
+    /// Requests that the open chat message be sent via the virtual send button.
+    #[cfg(target_os = "android")]
+    pub fn request_android_chat_send(&mut self) { self.touch_chat_send_pending = true; }
+
+    /// Whether the Android chat text input currently captures keyboard focus.
+    pub fn chat_input_active(&self, global_state: &GlobalState) -> bool {
+        cfg!(target_os = "android")
+            && self.typing()
+            && (global_state.settings.interface.toggle_chat || self.force_chat)
     }
 
     #[cfg(target_os = "android")]
@@ -1708,6 +1727,7 @@ impl Hud {
                             && healths.get(me).is_some_and(|h| !h.is_dead),
                         chat_visible: global_state.settings.interface.toggle_chat
                             || self.force_chat,
+                        chat_input: self.chat_input_active(global_state),
                         riding: client.is_riding(),
                         has_mount_target,
                         has_trade_target,
@@ -4021,6 +4041,16 @@ impl Hud {
                 c.prepare_tab_completion(input)
             })
             .and_then(self.force_chat_cursor.take(), |c, pos| c.cursor_pos(pos))
+            .send_now({
+                #[cfg(target_os = "android")]
+                {
+                    std::mem::take(&mut self.touch_chat_send_pending)
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    false
+                }
+            })
             .set(self.ids.chat, ui_widgets)
             {
                 match event {
@@ -4053,6 +4083,10 @@ impl Hud {
                         global_state.settings.chat.chat_pos_y = pos.y;
                     },
                     chat::Event::DisableForceChat => {
+                        self.force_chat = false;
+                    },
+                    chat::Event::BlurChat => {
+                        self.to_focus = Some(None);
                         self.force_chat = false;
                     },
                 }
@@ -5344,12 +5378,13 @@ impl Hud {
             WinEvent::Zoom(_) => !cursor_grabbed && !self.ui.no_widget_capturing_mouse(),
 
             WinEvent::InputUpdate(GameInput::Chat, true) => {
-                self.ui.focus_widget(if self.typing() {
-                    None
+                if self.typing() {
+                    self.ui.focus_widget(None);
+                    self.force_chat = false;
                 } else {
                     self.force_chat = true;
-                    Some(self.ids.chat)
-                });
+                    self.ui.focus_widget(Some(self.ids.chat));
+                }
                 true
             },
             WinEvent::InputUpdate(GameInput::Escape, true) => {
@@ -5677,6 +5712,15 @@ impl Hud {
             //Some(&pool),
             Some(proj_mat * view_mat * Mat4::translation_3d(-focus_off)),
         );
+
+        #[cfg(target_os = "android")]
+        {
+            let ime_wanted = self.chat_input_active(global_state);
+            if ime_wanted != self.ime_allowed {
+                self.ime_allowed = ime_wanted;
+                crate::android_ime::set_ime_focus(ime_wanted);
+            }
+        }
 
         events
     }
