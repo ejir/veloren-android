@@ -4086,7 +4086,7 @@ impl Hud {
                         self.force_chat = false;
                     },
                     chat::Event::BlurChat => {
-                        self.ui.focus_widget(None);
+                        self.to_focus = Some(None);
                         self.force_chat = false;
                     },
                 }
