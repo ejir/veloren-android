@@ -92,7 +92,7 @@ pub unsafe extern "system" fn Java_net_veloren_android_VelorenNativeActivity_nat
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_net_veloren_android_VelorenNativeActivity_nativeImeCommit(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _class: JClass<'_>,
     text: JString<'_>,
 ) {

@@ -1625,6 +1625,8 @@ impl Hud {
             self.voxel_minimap.maintain(client, &mut self.ui);
         }
         let scale = self.ui.scale();
+        #[cfg(target_os = "android")]
+        let chat_input_active = self.chat_input_active(global_state);
         let (ui_widgets, item_tooltip_manager, tooltip_manager) = &mut self.ui.set_widgets();
         // Draw the virtual touch controls before any other widget so the whole
         // HUD renders and captures input above them. While the pointer is
@@ -1727,7 +1729,7 @@ impl Hud {
                             && healths.get(me).is_some_and(|h| !h.is_dead),
                         chat_visible: global_state.settings.interface.toggle_chat
                             || self.force_chat,
-                        chat_input: self.chat_input_active(global_state),
+                        chat_input: chat_input_active,
                         riding: client.is_riding(),
                         has_mount_target,
                         has_trade_target,
