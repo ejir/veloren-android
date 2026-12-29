@@ -22,6 +22,8 @@ pub enum Kind {
     More,
     /// Cycles to the next expanded-grid page (acts on press, no game input).
     NextPage,
+    /// Sends the current chat message (acts on press, no game input).
+    ChatSend,
 }
 
 /// Facts about the player that decide which actions are offered.
@@ -61,6 +63,8 @@ pub struct Context {
     pub zoom_locked: bool,
     /// The character has died; keep only menus and the respawn control visible.
     pub dead: bool,
+    /// Android chat text input is focused; show only send and hide controls.
+    pub chat_input: bool,
 }
 
 /// Describes one context action before its text is localised.
@@ -404,7 +408,9 @@ const FIXED: [Fixed; 15] = [
 const FIRST_GRID_INDEX: usize = 1 + FIXED.len() + CONTEXT_SLOTS;
 const NEXT_PAGE_INDEX: usize = FIRST_GRID_INDEX + PAGE_SLOTS;
 const RESPAWN_INDEX: usize = NEXT_PAGE_INDEX + 1;
-pub const COUNT: usize = RESPAWN_INDEX + DEATH_SLOTS;
+const CHAT_SEND_INDEX: usize = RESPAWN_INDEX + DEATH_SLOTS;
+const CHAT_HIDE_INDEX: usize = CHAT_SEND_INDEX + 1;
+pub const COUNT: usize = CHAT_HIDE_INDEX + 1;
 
 /// Inputs that control how the overlay is laid out for a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -632,6 +638,34 @@ pub fn overlay(
     localize: impl Fn(&str) -> String,
 ) -> Overlay {
     let scale = view.size_scale.clamp(SIZE_SCALE_MIN, SIZE_SCALE_MAX);
+    if ctx.chat_input {
+        return Overlay {
+            buttons: vec![
+                Shown {
+                    index: CHAT_SEND_INDEX,
+                    action: Some(Kind::ChatSend),
+                    center: Vec2::new(0.355, 0.84),
+                    diameter: D_MENU * scale,
+                    label: localize("hud-chat-send"),
+                    active: false,
+                },
+                Shown {
+                    index: CHAT_HIDE_INDEX,
+                    action: Some(Kind::Input(GameInput::Chat)),
+                    center: Vec2::new(0.425, 0.84),
+                    diameter: D_MENU * scale,
+                    label: localize("hud-touch-chat-hide"),
+                    active: false,
+                },
+            ],
+            stick: StickVisual {
+                visible: false,
+                ..idle_stick(scale)
+            },
+            page: 0,
+            page_count: 1,
+        };
+    }
     let grid = grid(aspect, scale);
     let specs = layout(ctx);
     let enabled_specs: Vec<Spec> = specs.into_iter().filter(|spec| spec.enabled).collect();
@@ -818,6 +852,7 @@ pub enum TouchEvent {
     Button(GameInput, bool),
     ToggleMore,
     NextPage,
+    ChatSend,
     Look { dx: f32, dy: f32 },
 }
 
@@ -927,11 +962,29 @@ impl TouchController {
         if let Some(region) = regions.iter().find(|r| r.contains(position, width, height)) {
             match region.action {
                 Kind::Input(input) => {
-                    let was_down = self.count_input(input) > 0;
+                    // The More grid chat entry should open and focus the chat
+                    // text box, not merely toggle chat history visibility.
+                    let effective = if input == GameInput::ToggleChat {
+                        GameInput::Chat
+                    } else {
+                        input
+                    };
+                    let was_down = self.count_input(effective) > 0;
                     self.touches
-                        .insert(id, TouchBinding::Button(Kind::Input(input)));
+                        .insert(id, TouchBinding::Button(Kind::Input(effective)));
                     if !was_down {
-                        events.push(TouchEvent::Button(input, true));
+                        events.push(TouchEvent::Button(effective, true));
+                    }
+                },
+                Kind::ChatSend => {
+                    let was_held = self
+                        .touches
+                        .values()
+                        .any(|b| matches!(b, TouchBinding::Button(Kind::ChatSend)));
+                    self.touches
+                        .insert(id, TouchBinding::Button(Kind::ChatSend));
+                    if !was_held {
+                        events.push(TouchEvent::ChatSend);
                     }
                 },
                 Kind::More => {
@@ -1254,6 +1307,7 @@ mod tests {
             dancing: true,
             zoom_locked: false,
             dead: false,
+            chat_input: false,
         }
     }
 
@@ -1349,7 +1403,7 @@ mod tests {
     }
 
     fn is_anchored(shown: &Shown) -> bool {
-        shown.index >= 1 + FIXED.len() && shown.index < FIRST_GRID_INDEX
+        shown.index > FIXED.len() && shown.index < FIRST_GRID_INDEX
     }
 
     fn is_grid_cell(shown: &Shown) -> bool {
@@ -1788,6 +1842,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn chat_input_overlay_shows_only_send_and_hide() {
+        let mut ctx = full_context();
+        ctx.chat_input = true;
+        let frame = overlay(&ctx, ViewConfig::default(), 16.0 / 9.0, str::to_owned);
+        assert_eq!(frame.buttons.len(), 2);
+        assert!(!frame.stick.visible);
+        assert!(
+            frame
+                .buttons
+                .iter()
+                .any(|b| b.action == Some(Kind::ChatSend))
+        );
+        assert!(
+            frame
+                .buttons
+                .iter()
+                .any(|b| b.action == Some(Kind::Input(GameInput::Chat)))
+        );
+        let mut indexes: Vec<usize> = frame.buttons.iter().map(|b| b.index).collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        assert_eq!(indexes.len(), 2);
+        assert!(indexes.iter().all(|&index| index < COUNT));
+
+        let regs = regions(&frame.buttons);
+        let (width, height) = (1280.0, 720.0);
+        let mut controller = TouchController::new();
+        let send = regs.iter().find(|r| r.action == Kind::ChatSend).unwrap();
+        let pos = Vec2::new(send.center.x * width, send.center.y * height);
+        assert_eq!(controller.press(&regs, 1, pos, width, height), vec![
+            TouchEvent::ChatSend
+        ]);
+        assert!(controller.release(1).is_empty());
+
+        // Existing button regression guard: is_anchored range excludes fixed
+        // slots and grid cells (index > FIXED.len(), not >= 1 + FIXED.len()).
+        assert!(!is_anchored_test_index(FIXED.len()));
+        assert!(is_anchored_test_index(FIXED.len() + 1));
+    }
+
+    fn is_anchored_test_index(index: usize) -> bool {
+        index > FIXED.len() && index < FIRST_GRID_INDEX
     }
 
     #[test]

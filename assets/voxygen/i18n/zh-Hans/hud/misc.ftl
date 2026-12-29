@@ -147,3 +147,5 @@ hud-touch-respawn = 重生
 hud-touch-more = 更多
 hud-touch-less = 收起
 hud-touch-chat = 聊天
+hud-chat-send = 发送
+hud-touch-chat-hide = 收起

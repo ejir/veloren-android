@@ -162,6 +162,7 @@ pub struct Chat<'a> {
 
     localized_strings: &'a Localization,
     clear_messages: bool,
+    send_now: bool,
 }
 
 impl<'a> Chat<'a> {
@@ -191,6 +192,7 @@ impl<'a> Chat<'a> {
             localized_strings,
             scale,
             clear_messages,
+            send_now: false,
         }
     }
 
@@ -215,6 +217,11 @@ impl<'a> Chat<'a> {
 
     pub fn cursor_pos(mut self, index: Index) -> Self {
         self.force_cursor = Some(index);
+        self
+    }
+
+    pub fn send_now(mut self, send_now: bool) -> Self {
+        self.send_now = send_now;
         self
     }
 
@@ -269,6 +276,7 @@ pub enum Event {
     ResizeChat(Vec2<f64>),
     MoveChat(Vec2<f64>),
     DisableForceChat,
+    BlurChat,
 }
 
 impl Widget for Chat<'_> {
@@ -954,20 +962,26 @@ impl Widget for Chat<'_> {
         }
         // If either Return or Enter is pressed and the input box is not empty, send the current
         // message.
-        else if ui
-            .widget_input(state.ids.chat_input)
-            .presses()
-            .key()
-            .any(|key_press| {
-                let has_message = !state.input.message.is_empty();
-                let pressed = matches!(key_press.key, Key::Return | Key::NumPadEnter);
-                if pressed {
-                    // If chat was hidden, scroll to bottom the next time it is opened
-                    state.update(|s| s.scroll_next |= force_chat);
-                    events.push(Event::DisableForceChat);
-                }
-                has_message && pressed
-            })
+        else if self.send_now && state.input.message.is_empty() {
+            // Touch Send tapped on an empty draft: close chat without sending.
+            state.update(|s| s.scroll_next |= force_chat);
+            events.push(Event::DisableForceChat);
+            events.push(Event::BlurChat);
+        } else if self.send_now
+            || ui
+                .widget_input(state.ids.chat_input)
+                .presses()
+                .key()
+                .any(|key_press| {
+                    let has_message = !state.input.message.is_empty();
+                    let pressed = matches!(key_press.key, Key::Return | Key::NumPadEnter);
+                    if pressed {
+                        // If chat was hidden, scroll to bottom the next time it is opened
+                        state.update(|s| s.scroll_next |= force_chat);
+                        events.push(Event::DisableForceChat);
+                    }
+                    has_message && pressed
+                })
         {
             let msg = state.input.message.clone();
             state.update(|s| {
@@ -990,6 +1004,9 @@ impl Widget for Chat<'_> {
                 }
             } else {
                 events.push(Event::SendMessage(msg));
+            }
+            if self.send_now {
+                events.push(Event::BlurChat);
             }
         }
 

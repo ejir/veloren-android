@@ -86,6 +86,12 @@ pub fn run(
             winit::event::Event::AboutToWait => {
                 event_span.take();
                 poll_span.take();
+                #[cfg(target_os = "android")]
+                for text in crate::android_ime::drain_commits() {
+                    global_state
+                        .window
+                        .send_event(Event::Ui(ui::Event(conrod_core::event::Input::Text(text))));
+                }
                 if polled_twice {
                     handle_main_events_cleared(&mut states, event_loop, &mut global_state);
                 }
