@@ -69,7 +69,7 @@ pub unsafe extern "system" fn JNI_OnLoad(vm: *mut RawJavaVM, _reserved: *mut c_v
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_net_veloren_android_VelorenNativeActivity_nativeBindBridge(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _class: JClass<'_>,
     activity: JObject<'_>,
 ) {
@@ -92,7 +92,7 @@ pub unsafe extern "system" fn Java_net_veloren_android_VelorenNativeActivity_nat
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_net_veloren_android_VelorenNativeActivity_nativeImeCommit(
-    env: JNIEnv<'_>,
+    mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     text: JString<'_>,
 ) {
